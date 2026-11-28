@@ -29,21 +29,6 @@ use agentspaces::wire::identity::Identity;
 use agentspaces::wire::pdt::store::{MemoryNodes, Nodes};
 use agentspaces_pdt::{FileNodes, FileShare, FileShareConfig, Pdt, PdtConfig};
 
-/// What a beacon document gave: the group to join by id and its seeds.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BeaconJoin {
-    /// The group's name in the document.
-    pub name: String,
-    /// `aspace://<group-id>`.
-    pub join: String,
-    /// The seeds, comma-separated `scheme://host:port`.
-    pub seeds: String,
-    /// The signer, when the document is signed.
-    pub signer: Option<String>,
-}
-
-/// The URL of a beacon document: `url` as given when it names a path, else the well-known path
-/// under it.
 pub fn beacon_url(url: &str) -> Result<String, String> {
     let trimmed = url.trim();
     let rest = trimmed
@@ -54,52 +39,6 @@ pub fn beacon_url(url: &str) -> Result<String, String> {
         Some(at) if rest.len() > at + 1 => trimmed.to_string(),
         _ => format!("{}{}", trimmed.trim_end_matches('/'), agentspaces::wire::beacon::WELL_KNOWN),
     })
-}
-
-/// Reads a beacon document's bytes: the group (by `name` when given, else the only one), checked
-/// as Java's URL locator checks it (a carried signature must verify), with the seeds this peer
-/// dials.
-pub fn beacon_join(bytes: &[u8], name: Option<&str>) -> Result<BeaconJoin, String> {
-    use agentspaces::wire::beacon;
-    let doc = beacon::BeaconDocument::parse(bytes).map_err(|e| format!("the beacon document: {e}"))?;
-    let signer = beacon::verify_document(&doc, None).map_err(|e| format!("the beacon document: {e}"))?;
-    let group = beacon::group_from_document(&doc, None, name).map_err(|e| format!("the beacon document: {e}"))?;
-    let id = match (&group.founding, &group.id) {
-        (Some(f), _) if !f.is_empty() => format!("aspace://{}", beacon::verified_group_id(group, None).map_err(|e| e.to_string())?),
-        (_, Some(id)) => id.clone(),
-        _ => return Err(format!("the beacon's group {} has no id to join by", group.name)),
-    };
-    let seeds: Vec<String> = beacon::seeds_of(group, &["tcp", "tls"]).iter().map(ToString::to_string).collect();
-    if seeds.is_empty() {
-        return Err(format!("the beacon's group {} lists no tcp or tls seed", group.name));
-    }
-    Ok(BeaconJoin { name: group.name.clone(), join: id, seeds: seeds.join(","), signer })
-}
-
-/// Fetches a beacon document (10 s, at most the document bound) and reads it.
-pub async fn fetch_beacon(url: &str, name: Option<&str>) -> Result<BeaconJoin, String> {
-    let url = beacon_url(url)?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| format!("an HTTP client: {e}"))?;
-    let response = client.get(&url).send().await.map_err(|e| {
-        let mut cause = e.to_string();
-        let mut source = std::error::Error::source(&e);
-        while let Some(inner) = source {
-            cause = inner.to_string();
-            source = inner.source();
-        }
-        format!("fetching {url}: {cause}; is the share that served this URL still open?")
-    })?;
-    if !response.status().is_success() {
-        return Err(format!("fetching {url}: HTTP {}", response.status()));
-    }
-    let bytes = response.bytes().await.map_err(|e| format!("reading {url}: {e}"))?;
-    if bytes.len() > agentspaces::wire::beacon::MAX_DOCUMENT_BYTES {
-        return Err(format!("{url} answered {} bytes, past the beacon document bound", bytes.len()));
-    }
-    beacon_join(&bytes, name)
 }
 
 /// The spaces this member can name: the fleet file's for the group, the spaces the group
@@ -167,6 +106,7 @@ pub async fn connect(options: JoinOptions) -> Result<Connection, String> {
     let spaces = config.settings.spaces.clone();
     let timeout = config.join_timeout;
     let mut peer_config = config.peer_config(identity).map_err(|e| e.to_string())?;
+    peer_config.bootstrap = agentspaces_bootstrap::bootstrap_for(&config).map_err(|e| e.to_string())?;
     peer_config.dial_timeout = peer_config.dial_timeout.min(timeout);
     let seeds: Vec<String> = config.settings.seeds.iter().map(ToString::to_string).collect();
     let peer = match tokio::time::timeout(timeout, Peer::start(peer_config)).await {
@@ -213,19 +153,5 @@ mod tests {
         assert_eq!(beacon_url("http://h:1/").unwrap(), "http://h:1/.well-known/agentspaces/beacon.json");
         assert_eq!(beacon_url("https://h/j/abc").unwrap(), "https://h/j/abc");
         assert!(beacon_url("tcp://h:1").is_err());
-    }
-
-    #[test]
-    fn a_beacon_names_the_group_and_its_seeds() {
-        let doc = br#"{"v":1,"ttl":300,"groups":[{"name":"readiness","id":"aspace://z93ZbrUvdPW2yeGTUwLJqrRDfKcyTV8LzeKJrGwWNNjuz",
-            "seeds":[{"transport":"tcp","address":"127.0.0.1:63338","priority":1},{"transport":"tcp","address":"127.0.0.1:63336","priority":0},
-            {"transport":"webrtc","address":"x:1","priority":2}]}]}"#;
-        let join = beacon_join(doc, None).unwrap();
-        assert_eq!(join.name, "readiness");
-        assert_eq!(join.join, "aspace://z93ZbrUvdPW2yeGTUwLJqrRDfKcyTV8LzeKJrGwWNNjuz");
-        assert_eq!(join.seeds, "tcp://127.0.0.1:63336,tcp://127.0.0.1:63338");
-        assert!(beacon_join(doc, Some("other")).is_err());
-        let forged = br#"{"v":1,"issuer":"zX","issuerKey":"AAAA","issued":"2026-11-21T00:00:00Z","ttl":300,"groups":[],"signature":"AAAA"}"#;
-        assert!(beacon_join(forged, None).is_err(), "a signature that does not verify is refused");
     }
 }

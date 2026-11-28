@@ -174,17 +174,30 @@ async fn main() -> ExitCode {
         eprintln!("spacewalk: the log {}: {e}", path.display());
         return ExitCode::from(2);
     }
-    let (mut seeds, mut group, mut join) = (cli.seeds.clone(), cli.group.clone(), cli.join.clone());
+    let (seeds, mut group, mut join) = (cli.seeds.clone(), cli.group.clone(), cli.join.clone());
+    // The beacon through the bootstrap chain's URL locator; the document names the
+    // group, and the chain finds its seeds and founding (and asks again when they go away).
+    let mut beacon = None;
     if let Some(url) = &cli.beacon {
-        match spacewalk::connect::fetch_beacon(url, cli.group.as_deref()).await {
-            Ok(b) => {
-                tracing::info!(group = %b.name, join = %b.join, seeds = %b.seeds, signer = ?b.signer, "beacon read");
-                if cli.command.is_none() {
-                    eprintln!("spacewalk: the beacon names {} ({}), seeds {}", b.name, b.join, b.seeds);
+        let discovered = match spacewalk::connect::beacon_url(url) {
+            Ok(document) => {
+                let options = agentspaces_bootstrap::UrlOptions { allow_plain: true, allow_private: true, ..Default::default() };
+                match agentspaces_bootstrap::UrlLocator::new(Vec::new(), options) {
+                    Ok(locator) => locator.discover(&document, cli.group.as_deref()).await.map(|d| (d, document)).map_err(|e| e.0),
+                    Err(e) => Err(e.0),
                 }
-                seeds = Some(seeds.map_or(b.seeds.clone(), |s| format!("{s},{}", b.seeds)));
-                join = Some(b.join);
+            }
+            Err(e) => Err(e),
+        };
+        match discovered {
+            Ok((found, document)) => {
+                tracing::info!(group = %found.name, join = %found.join, signer = ?found.signer, "beacon read");
+                if cli.command.is_none() {
+                    eprintln!("spacewalk: the beacon names {} ({})", found.name, found.join);
+                }
+                join = Some(found.join);
                 group = None;
+                beacon = Some(document);
             }
             Err(e) => {
                 eprintln!("spacewalk: {e}");
@@ -200,6 +213,7 @@ async fn main() -> ExitCode {
         keystore: cli.keystore.clone(),
         profile: cli.profile.clone(),
         join_timeout: cli.join_timeout.map(Duration::from_secs),
+        beacon,
         ..Overrides::default()
     };
     if cli.command.is_none() {

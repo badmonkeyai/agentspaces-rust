@@ -25,7 +25,7 @@
 //! # The AppCard revision (SPEC v0.1.32, §6.1a.2 to §6.1a.6)
 //!
 //! - An `AppCard`'s `kind` says how the app connects and is closed to `peer`, `fed`, `gateway`,
-//!   and `assembled` ([`APP_KINDS`]); `host.signOn` is `idp` or `none` ([`HOST_SIGN_ONS`]). A
+//!   `assembled`, and, since v0.1.38, `dynamic` ([`APP_KINDS`]); `host.signOn` is `idp` or `none` ([`HOST_SIGN_ONS`]). A
 //!   reader treats a card with any other closed value as undecodable (SPEC §6.1b).
 //! - `origin` ([`app_card_origin`]) and `formats` ([`formats_hold`]) are open values under a
 //!   grammar and bounds; a reader never refuses a value the registry lacks.
@@ -798,7 +798,7 @@ pub struct AppCard<'a> {
     pub ttl: &'a str,
     /// The app's name; must not be blank.
     pub name: &'a str,
-    /// How the app connects, one of [`APP_KINDS`] (`peer`, `fed`, `gateway`, `assembled`); blank
+    /// How the app connects, one of [`APP_KINDS`] (`peer`, `fed`, `gateway`, `assembled`, `dynamic`); blank
     /// reads as `"fed"`.
     pub kind: &'a str,
     /// One of [`APP_SHAPES`]; blank reads as `"web"`.

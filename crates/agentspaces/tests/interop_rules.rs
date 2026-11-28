@@ -165,8 +165,9 @@ struct JavaNode {
 }
 
 impl JavaNode {
-    /// Starts the seed with `args` after the port, and reads its first line.
-    async fn start(classpath: &str, port: u16, args: &[&str], name: &str) -> JavaNode {
+    /// Starts the seed with `args` after the port, and reads its first line; the node's log tail when it
+    /// printed nothing.
+    async fn try_start(classpath: &str, port: u16, args: &[&str], name: &str) -> Result<JavaNode, String> {
         let logs = Path::new(env!("CARGO_TARGET_TMPDIR")).join("interop-rules");
         std::fs::create_dir_all(&logs).expect("a log directory");
         let log = logs.join(format!("{name}-{}.log", std::process::id()));
@@ -201,25 +202,36 @@ impl JavaNode {
             peer: String::new(),
             port,
         };
-        let event = node
-            .next_json(STARTUP)
-            .await
-            .unwrap_or_else(|| panic!("the Java node printed nothing:\n{}", node.log_tail()));
+        let Some(event) = node.next_json(STARTUP).await else {
+            return Err(node.log_tail());
+        };
         assert!(
             event["event"] == "dialing" || event["event"] == "listening",
             "{event}"
         );
         node.peer = event["peer"].as_str().unwrap_or_default().to_owned();
-        node
+        Ok(node)
     }
 
     /// A Java node listening on a free port.
+    ///
+    /// The port is free when probed but is bound later by the Java process, so another process may
+    /// take it first (a `BindException` seen once in a full run with every test binary in parallel):
+    /// such a start is retried on a fresh port, up to five times. Any other failure panics.
     async fn listen(classpath: &str, extra: &[&str], name: &str) -> JavaNode {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|listener| listener.local_addr())
-            .expect("a free port")
-            .port();
-        JavaNode::start(classpath, port, extra, name).await
+        let mut last = String::new();
+        for _ in 0..5 {
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|listener| listener.local_addr())
+                .expect("a free port")
+                .port();
+            match JavaNode::try_start(classpath, port, extra, name).await {
+                Ok(node) => return node,
+                Err(tail) if tail.contains("Address already in use") => last = tail,
+                Err(tail) => panic!("the Java node printed nothing:\n{tail}"),
+            }
+        }
+        panic!("the Java node found no free port in five tries:\n{last}")
     }
 
     async fn next_json(&mut self, wait: Duration) -> Option<Json> {

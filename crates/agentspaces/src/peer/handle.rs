@@ -100,6 +100,7 @@ impl Peer {
     /// listener and seed must attest (`tls`): a `tcp` one is refused
     /// ([`PeerError::InvalidArgument`]).
     pub async fn start(config: PeerConfig) -> Result<Peer, PeerError> {
+        let config = locate_first(config).await?;
         let PeerConfig {
             identity,
             group,
@@ -123,6 +124,7 @@ impl Peer {
             audit_budget,
             horizon,
             horizon_engage_rounds,
+            bootstrap,
         } = config;
         let (group_id, founding, joining) = resolve_group(&group)?;
         let listening = !listen_config.listeners.is_empty();
@@ -153,7 +155,8 @@ impl Peer {
         .with_bounds(space_max_entries, fetched_block_bytes)
         .with_listen(space_max_bytes, &listen_config)
         .with_audit(audit, audit_budget)
-        .with_horizon(horizon, horizon_engage_rounds);
+        .with_horizon(horizon, horizon_engage_rounds)
+        .with_bootstrap(bootstrap);
         let bound = listen::bind(&listen_config.listeners, &identity).await?;
         let listen_addrs: Arc<[Seed]> = bound.iter().filter_map(listen::listen_seed).collect();
         let seeds = actor::expand_seeds(&seeds, &dialers, settings.dial_timeout).await;
@@ -345,6 +348,16 @@ impl Peer {
     /// 65 536 members; when full, a newcomer replaces the oldest member known only by a frame.
     pub async fn members(&self) -> Vec<String> {
         self.call(|actor| actor.members()).await.unwrap_or_default()
+    }
+
+    /// This peer's signed self-advertisement as of now (`PeerNode.SignedPeerAd`, CBOR): what the
+    /// `peers` stream carries, and what a multicast beacon datagram is (SPEC §10.0a).
+    pub async fn signed_self_ad(&self) -> Result<Vec<u8>, PeerError> {
+        self.call(|actor| {
+            let now = actor.now();
+            actor.self_ad_payload(now)
+        })
+        .await
     }
 
     /// A member's verified self-advertisement, once the `peers` stream carried one: the newest
@@ -896,6 +909,55 @@ impl Peer {
 
 /// The GroupID to join, the verified founding when one is held, and whether the founding must
 /// still be asked for (a join by id).
+/// Asks the bootstrap chain before the first dial: its endpoints go ahead of
+/// the configured seeds, a signed founding it carries for a group joined by GroupID becomes the
+/// founding document once it verifies against that id, and under `require` a chain that answers
+/// nothing fails the start naming each locator's trace (Java `PeerNode.joinGroup`).
+async fn locate_first(mut config: PeerConfig) -> Result<PeerConfig, PeerError> {
+    let Some(bootstrap) = config.bootstrap.clone() else {
+        return Ok(config);
+    };
+    let mut hint = bootstrap.locate(true).await;
+    if hint.is_empty() && bootstrap.chain.locate_policy().require {
+        return Err(PeerError::InvalidArgument(format!(
+            "no locator answered for {} and bootstrap.require is set; {}",
+            bootstrap.request.group_name,
+            bootstrap.trace_text()
+        )));
+    }
+    // Java's PeerNode.joinGroup: a dial-only peer with nothing to dial keeps asking within the join
+    // timeout, in slices of 1 s doubling to 5 s (a multicast beacon, for one, answers once a
+    // member's datagram arrives).
+    let dial_only = config.listen.listeners.is_empty();
+    let deadline = tokio::time::Instant::now() + config.join_timeout;
+    let mut slice = Duration::from_secs(1);
+    while dial_only && config.seeds.is_empty() && hint.endpoints.is_empty() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(slice.min(deadline.saturating_duration_since(tokio::time::Instant::now()))).await;
+        slice = (slice * 2).min(Duration::from_secs(5));
+        let again = bootstrap.locate(true).await;
+        if !again.is_empty() {
+            hint = again;
+        }
+    }
+    if let (GroupSpec::Join(uri), Some(bytes)) = (&config.group, &hint.founding) {
+        let wanted = ids::parse_group_id(uri).map(str::to_owned);
+        let verified = cbor::decode(bytes).ok().and_then(|v| founding::verify_signed_group_ad(&v));
+        if verified.is_some() && verified == wanted {
+            config.group = GroupSpec::FoundingDocument(bytes.clone());
+        } else {
+            tracing::warn!(group = %uri, "agentspaces: the located founding is not the founding of the group; joining by id");
+        }
+    }
+    let mut seeds = hint.seeds();
+    for seed in config.seeds.drain(..) {
+        if !seeds.contains(&seed) {
+            seeds.push(seed);
+        }
+    }
+    config.seeds = seeds;
+    Ok(config)
+}
+
 fn resolve_group(group: &GroupSpec) -> Result<(String, Option<Map>, bool), PeerError> {
     match group {
         GroupSpec::FoundingText(text) => {

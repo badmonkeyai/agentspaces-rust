@@ -3,12 +3,15 @@
 All notable changes to AgentSpaces for Rust. The crates share one version,
 which follows the AgentSpaces core.
 
-## Unreleased: 0.5.0
+## 0.7.0 (2026-11-28, with AgentSpaces 0.7.0)
 
 The first release: a Rust fleet member, the `aspace` command, and an MCP
-gateway, on wire version 3 as SPEC v0.1.33 defines it. Not yet on
-crates.io: build from a clone (`cargo install --locked --path crates/aspace`
-for the command).
+gateway, on wire version 3 as SPEC v0.1.33 defines it, with the timing and
+loop rules of SPEC v0.1.36 and v0.1.37, the content swarm, persistent data
+trees, and the `spacewalk` file-share command. Not on crates.io: build
+from a clone (`cargo install --locked --path crates/aspace` for the
+command). The crates go with the AgentSpaces 0.7.0 release of 2026-11-28,
+but their `Cargo.toml` still reads 0.5.0 and nothing is published.
 
 The peer joins a fleet through a seed, any AgentSpaces peer that listens, such
 as a Java node or another Rust peer: started with listeners, a Rust peer is a
@@ -107,6 +110,52 @@ What a dial-only member of layers 0 to 3 must do, brought up to SPEC v0.1.33:
   bytes escape a character past U+FFFF as Java does.
 - **Agent ids (SPEC §9.2 R5).** A local name holds no `:`.
 - **Java interop** runs against the AgentSpaces 0.6.0 core.
+
+### Content swarm, persistent data trees, and `spacewalk` (2026-11-19 to 2026-11-21)
+
+`docs/systems-engineering/srad/spacewalk.md` §10 in the AgentSpaces
+workspace is the record. A Rust member now shares files with a Java member
+or the Groovy console both ways.
+
+- **Values and the level-1 wire in `agentspaces-wire`.** `agentspaces-wire::pdt`
+  holds CIDs, nodes, the CHAMP map and set, the vector, FastCDC, the blob
+  (a prolly tree with a streaming writer), `PRef`, and `vg` chain nodes.
+  `agentspaces-wire::content` holds `Manifest`, `Holding` and the level-1
+  content messages under the annex I.1a schemas. Every level-1 `pdt_*` and
+  `content_*` golden vector passes byte for byte.
+- **The tree exchange in the peer (`agentspaces::content`).** `Content` runs
+  over a started `Peer`: it publishes the content-swarm advertisement with
+  `trees` = `"1"`, answers `NODE_WANT` and `TREE_WANT`, keeps one leased
+  `Holding` per held tree root in the `content` space, and fetches trees
+  from several sources, verifying every node by its CID.
+- **The piece exchange.** `PieceStore`, `MemoryPieces` and `FilePieces`
+  (resumable, with a quota), `publish_file` and `fetch_artifact` (rarest
+  first, a window of 2 growing to 16, endgame, hash check and strike),
+  and `MANIFEST_WANT`. The `aspace` command gains `put [--in-place]
+  [--exit]`, `get -o FILE` and `content ls [--json]`.
+- **Refs (new crate `agentspaces-pdt`).** `Pdt` over a started `Content`,
+  with `map_ref`, `set_ref` and `tree_ref`. A ref reads the live `PRef#v1`
+  heads of its name, merges them key by key against their common base, and
+  swaps with an inline delta of up to 32 KiB. Own heads renew at half life.
+- **The file share.** `agentspaces-pdt::files::FileShare` publishes, lists,
+  downloads and withdraws files the way the Groovy console's Add to space
+  does (a `file-share` tree ref and a `SharedFile` record). A download
+  checks the path and size, writes a temporary file then renames it, and is
+  never executable. `FileNodes` is a durable node store, one verified file
+  per node.
+- **`spacewalk` (new crate).** A two-pane terminal UI (ratatui over
+  crossterm) and the commands `spacewalk ls [--json]`, `put [--exit]`,
+  `get [--overwrite]` and `rm`. It joins by `--beacon URL` (a signed
+  document is checked), logs to `--log FILE`, keeps a durable store under
+  `--store DIR`, and opens a space picker when no space is named. It warns
+  when a link is unencrypted.
+- **Interop tests** under `ASPACE_INTEROP_REQUIRED=1`: trees, refs, the file
+  share and artifacts, each both ways against a Java node.
+- **Not built.** A `linear` swap (refused by name), the fork check before a
+  superseded head is withdrawn, retention and node collection, lazy follow
+  and eager push; `payloadRef` content roots and escalation above 4 MiB,
+  the AppCard spill fetch, collections, group-key sealing per piece, and
+  requests for a range below a piece.
 
 ### SPEC v0.1.36: timing and loops
 
@@ -479,8 +528,8 @@ The fleet catalogue as Model Context Protocol tools, on the official Rust SDK
 
 ### Not in this release
 
-- Persistent data trees (SPEC annex H and PDT 2), the content swarm and its
-  `pdt` level, and so fetching a spilled card's parts document.
+- The parts of persistent data trees and the content swarm listed as not
+  built above, and so fetching a spilled card's parts document.
 - The hashed digest exchange and the lazy-push gossip tree, with its waits
   (SPEC §9.4); a listening peer answers full digests and pushes rumors to
   every link.
@@ -490,8 +539,7 @@ The fleet catalogue as Model Context Protocol tools, on the official Rust SDK
 - A full mesh: a listening peer does not dial the members it learns of, so
   members reach one another through their hub; the `ws`, `http`, QUIC,
   DTLS, and WebRTC transports.
-- The vote, aggregate, semantic discovery, and connector capabilities; the
-  content swarm and artifacts.
+- The vote, aggregate, semantic discovery, and connector capabilities.
 - Bindings for C, Swift, Kotlin, and WebAssembly, and framework adapters.
 - `aspace` on Windows: the daemon's named pipe compiles but has not run, and
   `work` and the signal handling are Unix-only.

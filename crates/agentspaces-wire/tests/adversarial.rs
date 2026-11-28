@@ -824,6 +824,7 @@ fn hostile_cards_are_undecodable_for_their_own_rule() {
         ("app_card_origin_formats_cbor", "AppCard"),
         ("app_card_spill_cbor", "AppCard"),
         ("app_card_host_cbor", "AppCard"),
+        ("app_card_dynamic_cbor", "AppCard"),   // v0.1.38: the dynamic kind
         ("agent_card_spill_cbor", "AgentCard"),
         ("agent_card_threads_cbor", "AgentCard"),
     ] {

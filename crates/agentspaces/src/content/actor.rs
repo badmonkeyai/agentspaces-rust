@@ -359,14 +359,6 @@ impl Actor {
             .collect();
     }
 
-    async fn is_tree_member(&mut self, peer: &str) -> bool {
-        if self.tree_members.contains(peer) {
-            return true;
-        }
-        self.refresh_members(true).await;
-        self.tree_members.contains(peer)
-    }
-
     async fn holders(&mut self, root: &str) -> Vec<String> {
         let template = Template::new(HOLDING_TYPE).tag_eq("root", root);
         let Ok(entries) = self.space.read_all(&template, 256).await else {
@@ -520,18 +512,12 @@ impl Actor {
             // requests are answered at once, so a cancel finds nothing queued
             Message::Cancel { .. } => {}
             Message::Manifest { root, record } => self.on_manifest(&root, &record).await,
-            Message::NodeWant { req, cids } => {
-                if !self.is_tree_member(&from).await {
-                    self.counters.tree_messages_dropped += 1;
-                    return;
-                }
-                self.serve_nodes(&from, req, &cids).await;
-            }
+            // A tree request is served to any member, as the Java node serves it (TreeServer.serve): its
+            // sender showed it speaks trees by asking. The `trees` advertisement only picks the members
+            // this peer asks; gating answers on it dropped the first request of a member whose
+            // advertisement had not folded yet, a 10 s stall for that member (the file-share interop run).
+            Message::NodeWant { req, cids } => self.serve_nodes(&from, req, &cids).await,
             Message::TreeWant { req, root, haves, budget } => {
-                if !self.is_tree_member(&from).await {
-                    self.counters.tree_messages_dropped += 1;
-                    return;
-                }
                 self.serve_tree(&from, req, &root, haves.unwrap_or_default(), budget).await;
             }
             Message::Nodes { req, nodes, sealed, missing, .. } => {

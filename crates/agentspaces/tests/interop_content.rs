@@ -163,10 +163,23 @@ struct JavaNode {
 impl JavaNode {
     /// Starts the seed listening on a free port, with `args` after the port.
     async fn listen(classpath: &str, args: &[&str], name: &str) -> JavaNode {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|listener| listener.local_addr())
-            .expect("a free port")
-            .port();
+        let mut last = String::new();
+        for _ in 0..5 {
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .and_then(|listener| listener.local_addr())
+                .expect("a free port")
+                .port();
+            match JavaNode::try_listen_on(classpath, port, args, name).await {
+                Ok(node) => return node,
+                Err(tail) if tail.contains("Address already in use") => last = tail,
+                Err(tail) => panic!("the Java node printed nothing:\n{tail}"),
+            }
+        }
+        panic!("the Java node found no free port in five tries:\n{last}")
+    }
+
+    /// As [`JavaNode::listen`] on `port`, answering the node's log tail when it printed nothing.
+    async fn try_listen_on(classpath: &str, port: u16, args: &[&str], name: &str) -> Result<JavaNode, String> {
         let logs = Path::new(env!("CARGO_TARGET_TMPDIR")).join("interop-content");
         std::fs::create_dir_all(&logs).expect("a log directory");
         let log = logs.join(format!("{name}-{}.log", std::process::id()));
@@ -201,13 +214,12 @@ impl JavaNode {
             peer: String::new(),
             port,
         };
-        let event = node
-            .next_json(STARTUP)
-            .await
-            .unwrap_or_else(|| panic!("the Java node printed nothing:\n{}", node.log_tail()));
+        let Some(event) = node.next_json(STARTUP).await else {
+            return Err(node.log_tail());
+        };
         assert_eq!(event["event"], "listening", "{event}");
         node.peer = event["peer"].as_str().unwrap_or_default().to_owned();
-        node
+        Ok(node)
     }
 
     async fn next_json(&mut self, wait: Duration) -> Option<Json> {

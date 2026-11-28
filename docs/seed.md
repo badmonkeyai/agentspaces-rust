@@ -11,6 +11,7 @@
 - [tls and required attestation](#tls-and-required-attestation)
 - [A second seed](#a-second-seed)
 - [What it replicates, and its bounds](#what-it-replicates-and-its-bounds)
+- [A beacon document](#a-beacon-document)
 - [Output, stopping, and exit codes](#output-stopping-and-exit-codes)
 - [What it counts](#what-it-counts)
 - [In a Rust program](#in-a-rust-program)
@@ -149,6 +150,12 @@ Everything a remote can send is bounded:
 | A link's outbound queue | 16 MiB; a burst uses half, and a far end that stops reading is closed after 30 s |
 
 These are the defaults of `agentspaces::peer::ListenConfig`. A Rust program that listens can set each one.
+
+## A beacon document
+
+`--http ADDR` serves the group's signed beacon document at
+`http://ADDR/.well-known/agentspaces/beacon.json`, so members join with `--join` and `--beacon`
+alone, and Java peers with their `url` locator. [bootstrap.md](bootstrap.md) has the details.
 
 ## Output, stopping, and exit codes
 

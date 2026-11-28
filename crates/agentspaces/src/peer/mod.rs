@@ -266,6 +266,13 @@ pub struct PeerConfig {
     /// [`ListenConfig::anti_entropy_period`] when that is slower. It comes into force
     /// one longest lease plus five minutes after it engages.
     pub horizon_engage_rounds: u32,
+    /// The bootstrap chain (SPEC §10.0a): asked before the first dial, its
+    /// endpoints dialed with [`PeerConfig::seeds`], and a signed founding it carries for a group
+    /// joined by GroupID taken as the founding document once it verifies against that id, so the
+    /// join needs no GROUP_AD from a seed. A round of redials that reaches no seed asks it again,
+    /// paced by its [`LocatePolicy`](crate::bootstrap::LocatePolicy). `None` (the default) keeps
+    /// the seeds alone.
+    pub bootstrap: Option<crate::bootstrap::Bootstrap>,
 }
 
 impl PeerConfig {
@@ -295,6 +302,7 @@ impl PeerConfig {
             audit_budget: 1 << 20,
             horizon: true,
             horizon_engage_rounds: agentspaces_wire::horizon::DEFAULT_ENGAGE_ROUNDS,
+            bootstrap: None,
         }
     }
 

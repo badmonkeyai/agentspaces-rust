@@ -196,6 +196,8 @@ pub(super) struct Settings {
     /// The fully hinted rounds before the per-entry horizon engages
     /// (`PeerConfig::horizon_engage_rounds`, clamped to 1 ..= 64).
     pub horizon_engage_rounds: u32,
+    /// The bootstrap chain a failed redial round asks again (`PeerConfig::bootstrap`).
+    pub bootstrap: Option<crate::bootstrap::Bootstrap>,
 }
 
 /// The listening role's settings ([`ListenConfig`]), clamped to sane ranges.
@@ -264,7 +266,13 @@ impl Settings {
             audit_budget: agentspaces_wire::audit::BUDGET_DEFAULT,
             horizon: true,
             horizon_engage_rounds: agentspaces_wire::horizon::DEFAULT_ENGAGE_ROUNDS,
+            bootstrap: None,
         }
+    }
+
+    /// With the bootstrap chain the redial asks again.
+    pub fn with_bootstrap(self, bootstrap: Option<crate::bootstrap::Bootstrap>) -> Self {
+        Self { bootstrap, ..self }
     }
 
     /// These settings with the per-entry horizon of SPEC §7.3 on or off and its engage rounds
@@ -1013,7 +1021,7 @@ impl Actor {
 
     // ------------------------------------------------------------------------- clocks
 
-    fn now(&self) -> i64 {
+    pub(super) fn now(&self) -> i64 {
         self.clock.now_ms()
     }
 
@@ -1630,7 +1638,7 @@ impl Actor {
     /// This peer's signed self-advertisement as of `now` (SPEC §5.2): its resource hints and, on
     /// a listening peer, the endpoints of its listeners and the RELAY role (SPEC §5.4). A peer
     /// that advertises endpoints is dialed directly, so it names no `relay.via`.
-    fn self_ad_payload(&mut self, now: i64) -> Vec<u8> {
+    pub(super) fn self_ad_payload(&mut self, now: i64) -> Vec<u8> {
         let issued = self.self_ad_issue(now);
         let issued = time::instant_iso(issued);
         let mut hints = self.resource_hints.clone();
@@ -3647,6 +3655,11 @@ async fn redial(
     if !pause.is_zero() {
         tokio::time::sleep(pause).await;
     }
+    let mut candidates = candidates;
+    // The re-ask pacing of Java's PeerNode.relocateIfStale, per redial: not before the
+    // policy's floor since the last ask, nor before the last answer's TTL (clamped) runs out.
+    let mut last_locate: Option<Instant> = None;
+    let mut located_until: Option<Instant> = None;
     loop {
         // An actor that is gone (it ended, or a panic unwound it) wants no link.
         if inbound.is_closed() {
@@ -3686,6 +3699,27 @@ async fn redial(
                 channel.closer.close();
             }
             return;
+        }
+        if let Some(bootstrap) = settings.bootstrap.as_ref().filter(|b| !b.chain.seeds_only()) {
+            let now = Instant::now();
+            let policy = bootstrap.chain.locate_policy();
+            let rested = last_locate.is_none_or(|last| now.duration_since(last) >= policy.min());
+            let stale = located_until.is_none_or(|until| now >= until);
+            if rested && stale {
+                last_locate = Some(now);
+                let hint = bootstrap.locate(false).await;
+                located_until = Some(Instant::now() + policy.stale_after(hint.ttl));
+                let located = hint.seeds();
+                if !located.is_empty() {
+                    let mut merged = located;
+                    for seed in candidates.drain(..) {
+                        if !merged.contains(&seed) {
+                            merged.push(seed);
+                        }
+                    }
+                    candidates = merged;
+                }
+            }
         }
         tokio::time::sleep(table.next_wait(settings.reconnect_interval)).await;
     }

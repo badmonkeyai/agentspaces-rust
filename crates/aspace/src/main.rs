@@ -282,6 +282,7 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
             replicate,
             max_spaces,
             require_attestation,
+            http,
         } => {
             seed::seed(
                 global,
@@ -293,6 +294,7 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
                     replicate,
                     max_spaces,
                     require_attestation,
+                    http,
                 },
             )
             .await

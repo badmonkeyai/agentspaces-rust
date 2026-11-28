@@ -753,6 +753,8 @@ impl std::error::Error for ConfigError {
 pub const ENV_SOCKET: &str = "ASPACE_SOCKET";
 /// An invite key of an `INVITE` group ([`Config::invite`]).
 pub const ENV_INVITE: &str = "ASPACE_INVITE";
+/// A beacon document URL the bootstrap chain asks after the seeds (`--beacon`).
+pub const ENV_BEACON: &str = "ASPACE_BEACON";
 /// A listening peer's listeners, comma-separated ([`Config::listen`]).
 pub const ENV_LISTEN: &str = "ASPACE_LISTEN";
 /// What a listening peer's advertisement names in place of what it binds, comma-separated.
@@ -765,7 +767,7 @@ pub const ENV_XDG_CONFIG_HOME: &str = "XDG_CONFIG_HOME";
 /// The home directory, for `~` and the default configuration directory.
 pub const ENV_HOME: &str = "HOME";
 /// Every variable [`Config::from_env`] reads.
-pub const CONFIG_VARIABLES: [&str; 14] = [
+pub const CONFIG_VARIABLES: [&str; 15] = [
     ENV_SEEDS,
     ENV_GROUP,
     ENV_JOIN,
@@ -777,6 +779,7 @@ pub const CONFIG_VARIABLES: [&str; 14] = [
     ENV_HOME,
     ENV_XDG_CONFIG_HOME,
     ENV_INVITE,
+    ENV_BEACON,
     ENV_LISTEN,
     ENV_ADVERTISE,
     ENV_ANTI_ENTROPY_PERIOD,
@@ -920,6 +923,8 @@ pub struct Overrides {
     /// Whether the configuration is a listening peer's (`aspace seed`): no seed is required, and
     /// the listeners are resolved (see [Listening](self#listening)).
     pub listening: bool,
+    /// `--beacon`: a beacon document URL the bootstrap chain asks after the seeds.
+    pub beacon: Option<String>,
 }
 
 /// A group a peer founded itself ([`Overrides::founded`]): its name and the CBOR of its signed
@@ -992,6 +997,8 @@ pub struct FleetGroup {
     /// The group's `membership` (`open` or `invite`), as written: who a founder admits. Only a
     /// listening configuration judges it ([`Config::membership`]).
     pub membership: Option<String>,
+    /// The group's `bootstrap:` block, over the file's own.
+    pub bootstrap: crate::bootstrap::BootstrapSettings,
 }
 
 /// The `agentspaces:` subtree of a fleet file, read and checked ([`FleetFile::read`]).
@@ -1018,6 +1025,8 @@ pub struct FleetFile {
     pub bind: Vec<String>,
     /// `advertise`, as written, unchecked, as [`FleetFile::bind`].
     pub advertise: Vec<String>,
+    /// The file's `bootstrap:` block: every group's, unless its own sets a key.
+    pub bootstrap: crate::bootstrap::BootstrapSettings,
     /// The keys of the subtree and its groups a dial-only peer does not use, as dotted paths
     /// (values are never kept, so a secret under an unknown key is never shown); `bind` and
     /// `advertise` are listed too, since only a listening configuration reads them.
@@ -1064,6 +1073,11 @@ pub struct Config {
     /// [`Config::peer_config`] carries it as
     /// [`ListenConfig::anti_entropy_period`](crate::peer::ListenConfig::anti_entropy_period).
     pub anti_entropy_period: Option<Duration>,
+    /// The bootstrap settings of the group joined: the file's `bootstrap:` block under
+    /// the group's, with `--beacon` or `ASPACE_BEACON` added as a beacon URL. `None` when nothing
+    /// sets any: the peer dials its seeds alone. The `agentspaces-bootstrap` crate assembles the
+    /// chain ([`PeerConfig::bootstrap`](crate::peer::PeerConfig::bootstrap)).
+    pub bootstrap: Option<crate::bootstrap::BootstrapSettings>,
 }
 
 impl Config {
@@ -1352,6 +1366,20 @@ impl Config {
         origins.push(("group", group_origin));
         let group_key = chosen.map(|group| group.key.clone());
 
+        // The file's bootstrap block under the chosen group's, with --beacon or
+        // ASPACE_BEACON added; with any, the chain may find the seeds, so none are required.
+        let bootstrap = {
+            let base = file.map(|file| file.bootstrap.clone()).unwrap_or_default();
+            let mut settings = match chosen {
+                Some(group) => base.overlay(&group.bootstrap),
+                None => base,
+            };
+            if let Some(beacon) = flag(&overrides.beacon).or_else(|| var(ENV_BEACON)) {
+                settings = settings.with_beacon(&beacon);
+            }
+            (!settings.is_empty()).then_some(settings)
+        };
+
         // The seeds.
         let (seeds, seeds_origin) = if let Some(value) = flag(&overrides.seeds) {
             let origin = Origin::Flag(FLAG_SEEDS);
@@ -1367,7 +1395,7 @@ impl Config {
         } else {
             (Vec::new(), Origin::Default)
         };
-        if seeds.is_empty() && !overrides.listening {
+        if seeds.is_empty() && !overrides.listening && bootstrap.is_none() {
             let file_key = match (&group_key, file) {
                 (Some(key), Some(file)) => format!("{key}.seeds in {}", file.path.display()),
                 _ => "agentspaces.groups[].seeds in the fleet file".to_owned(),
@@ -1376,7 +1404,7 @@ impl Config {
                 what: "no seed to dial".to_owned(),
                 fix: format!(
                     "pass {FLAG_SEEDS}, set {ENV_SEEDS}, or list them under {file_key}, e.g. \
-                     {SEED_EXAMPLE}"
+                     {SEED_EXAMPLE}; or name a beacon with {ENV_BEACON} or a bootstrap: block"
                 ),
             });
         }
@@ -1559,7 +1587,7 @@ impl Config {
                 allow_plain: file.is_some_and(|file| file.allow_plain),
             });
         }
-        settings.check(!overrides.listening)?;
+        settings.check(!overrides.listening && bootstrap.is_none())?;
 
         // A listening configuration's listeners and membership.
         let (listen, membership) = if overrides.listening {
@@ -1603,6 +1631,7 @@ impl Config {
             listen,
             membership,
             anti_entropy_period,
+            bootstrap,
         })
     }
 
@@ -1635,7 +1664,8 @@ impl Config {
         &self,
         identity: agentspaces_wire::identity::Identity,
     ) -> Result<crate::peer::PeerConfig, ConfigError> {
-        self.settings.check(!self.listening)?;
+        // A bootstrap chain may find the seeds, so with one none are required here either.
+        self.settings.check(!self.listening && self.bootstrap.is_none())?;
         let mut hints = None;
         if let Some(key) = &self.invite {
             let origin = self
@@ -1758,6 +1788,7 @@ impl FleetFile {
             groups: Vec::new(),
             bind: Vec::new(),
             advertise: Vec::new(),
+            bootstrap: crate::bootstrap::BootstrapSettings::default(),
             ignored: Vec::new(),
         };
         for (normal, key, value) in &fields.entries {
@@ -1778,6 +1809,15 @@ impl FleetFile {
                     }
                 }
                 "allowplain" => file.allow_plain = value.as_bool().unwrap_or(false),
+                "bootstrap" => {
+                    file.bootstrap = crate::bootstrap::BootstrapSettings::from_json(value).map_err(|reason| {
+                        ConfigError::Invalid {
+                            origin: Box::new(at.origin()),
+                            value: String::new(),
+                            reason,
+                        }
+                    })?;
+                }
                 "peeradintervalmillis" => file.peer_ad_interval = millis_of(value, &at)?,
                 "gossip" => {
                     if let Some(gossip) = map_of(value, &at)? {
@@ -1870,6 +1910,7 @@ impl FleetGroup {
         let mut spaces = Vec::new();
         let mut join_timeout = None;
         let mut membership = None;
+        let mut bootstrap = crate::bootstrap::BootstrapSettings::default();
         for (normal, key, value) in &fields.entries {
             let field = at.child(key);
             let text = |value: &Json| -> Result<Option<String>, ConfigError> {
@@ -1908,6 +1949,15 @@ impl FleetGroup {
                     }
                 }
                 "jointimeoutmillis" => join_timeout = millis_of(value, &field)?,
+                "bootstrap" => {
+                    bootstrap = crate::bootstrap::BootstrapSettings::from_json(value).map_err(|reason| {
+                        ConfigError::Invalid {
+                            origin: Box::new(field.origin()),
+                            value: String::new(),
+                            reason,
+                        }
+                    })?;
+                }
                 // Judged only by a listening configuration, so a value a visitor cannot use
                 // never stops it.
                 "membership" => {
@@ -1962,7 +2012,9 @@ impl FleetGroup {
             join_timeout,
             membership,
         };
-        Ok((FleetGroup::named(&name, at, parts, lookup)?, ignored))
+        let mut group = FleetGroup::named(&name, at, parts, lookup)?;
+        group.bootstrap = bootstrap;
+        Ok((group, ignored))
     }
 
     fn named(
@@ -2016,6 +2068,7 @@ impl FleetGroup {
             spaces,
             join_timeout,
             membership,
+            bootstrap: crate::bootstrap::BootstrapSettings::default(),
         })
     }
 }

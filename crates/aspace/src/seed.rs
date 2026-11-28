@@ -82,6 +82,8 @@ pub struct SeedOptions {
     pub max_spaces: u16,
     /// `--require-attestation`.
     pub require_attestation: bool,
+    /// `--http`: where to serve the beacon document.
+    pub http: Option<String>,
 }
 
 /// `aspace seed`: listen and serve the group until interrupted.
@@ -125,7 +127,10 @@ pub async fn seed(global: &Global, options: SeedOptions) -> Result<(), Failure> 
         )));
     }
 
+    let document_identity = identity.clone();
     let mut peer_config = config.peer_config(identity)?;
+    peer_config.bootstrap = agentspaces_bootstrap::bootstrap_for(&config)
+        .map_err(|e| agentspaces::peer::PeerError::InvalidArgument(e.to_string()))?;
     let before = peer_config.seeds.len();
     peer_config
         .seeds
@@ -199,6 +204,16 @@ pub async fn seed(global: &Global, options: SeedOptions) -> Result<(), Failure> 
         }
     }
     note(listening_note(&config, &peer, join.as_deref(), &listen));
+    let _beacon = match &options.http {
+        Some(address) => {
+            let name = config.group_name.clone().unwrap_or_else(|| peer.group_id().to_owned());
+            let seeds = if advertise.is_empty() { listen.clone() } else { advertise.clone() };
+            let (task, url) = serve_beacon(address, document_identity, peer.clone(), name, seeds).await?;
+            note(format!("serving the beacon document at {url}"));
+            Some(task)
+        }
+        None => None,
+    };
 
     let mut events = peer.subscribe();
     if let Some(link) = peer.link() {
@@ -566,5 +581,85 @@ mod tests {
         ));
         let any_port = listener("tcp", "127.0.0.1:0", None);
         assert!(!same_address(&Seed::new("127.0.0.1", 0, "tcp"), &any_port));
+    }
+}
+
+/// Serves the group's beacon document over HTTP (GET and HEAD of the well-known path only),
+/// rebuilt and signed at each request so it names the seed's current founding and listeners.
+async fn serve_beacon(
+    address: &str,
+    identity: agentspaces::wire::identity::Identity,
+    peer: Peer,
+    name: String,
+    seeds: Vec<String>,
+) -> Result<(BeaconTask, String), Failure> {
+    use agentspaces::wire::beacon;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind(address)
+        .await
+        .map_err(|error| Failure::error(format!("cannot serve the beacon at {address}: {error}")))?;
+    let bound = listener
+        .local_addr()
+        .map_err(|error| Failure::error(format!("the beacon at {address}: {error}")))?;
+    let url = format!("http://{bound}{}", beacon::WELL_KNOWN);
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else { return };
+            let (identity, peer, name, seeds) = (identity.clone(), peer.clone(), name.clone(), seeds.clone());
+            tokio::spawn(async move {
+                let mut buffer = vec![0u8; 4096];
+                let n = match tokio::time::timeout(Duration::from_secs(5), socket.read(&mut buffer)).await {
+                    Ok(Ok(n)) => n,
+                    _ => return,
+                };
+                let request = String::from_utf8_lossy(&buffer[..n]);
+                let mut words = request.split_whitespace();
+                let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+                let (status, body) = if (method == "GET" || method == "HEAD") && path == beacon::WELL_KNOWN {
+                    let founding = peer.founding().await;
+                    // A group this seed founded is named in its founding; another keeps its name here.
+                    let named = founding
+                        .as_ref()
+                        .and_then(|signed| signed.get("advertisement"))
+                        .and_then(|ad| ad.get("name"))
+                        .and_then(|name| name.as_str())
+                        .map_or(name, str::to_owned);
+                    let mut group = beacon::Group::new(named).with_id(&format!("{}{}", ids::URI_PREFIX, peer.group_id()));
+                    if let Some(founding) = &founding {
+                        group = group.with_signed_founding(founding);
+                    }
+                    for seed in &seeds {
+                        if let Some((scheme, address)) = seed.split_once("://") {
+                            group = group.with_seed(scheme, address);
+                        }
+                    }
+                    let issued = time::instant_iso(SystemClock.now_ms());
+                    match beacon::sign_document(&identity, &issued, 300, vec![group]) {
+                        Ok(document) => ("200 OK", beacon::to_json(&document)),
+                        Err(_) => ("500 Internal Server Error", Vec::new()),
+                    }
+                } else {
+                    ("404 Not Found", Vec::new())
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: max-age=300\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                if method != "HEAD" {
+                    let _ = socket.write_all(&body).await;
+                }
+            });
+        }
+    });
+    Ok((BeaconTask(task), url))
+}
+
+/// The beacon server's task, stopped when the seed stops.
+struct BeaconTask(tokio::task::JoinHandle<()>);
+
+impl Drop for BeaconTask {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }

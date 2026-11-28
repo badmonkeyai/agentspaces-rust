@@ -516,6 +516,10 @@ async fn join_checks(config: &Config, identity: Identity) -> Vec<Check> {
         Ok(peer_config) => peer_config,
         Err(error) => return vec![Check::fail("join", error.to_string())],
     };
+    peer_config.bootstrap = match agentspaces_bootstrap::bootstrap_for(config) {
+        Ok(bootstrap) => bootstrap,
+        Err(error) => return vec![Check::fail("join", error.to_string())],
+    };
     peer_config.dial_timeout = peer_config.dial_timeout.min(config.join_timeout);
     let peer = match tokio::time::timeout(config.join_timeout, Peer::start(peer_config)).await {
         Ok(Ok(peer)) => peer,

@@ -102,6 +102,16 @@ pub struct Global {
                 (over ASPACE_INVITE); with no group named, it names the group"
     )]
     pub invite: Option<String>,
+    /// A beacon document URL the bootstrap chain asks after the seeds (over ASPACE_BEACON).
+    #[arg(
+        long,
+        global = true,
+        value_name = "URL",
+        help = "A beacon document URL to find the group's seeds and founding at, as a PWS or a \
+                beacon serves it (over ASPACE_BEACON); http and private addresses are allowed \
+                for a URL given here"
+    )]
+    pub beacon: Option<String>,
     /// The keystore directory (over ASPACE_KEYSTORE and the file's keystore; default
     /// ~/.config/agentspaces/keys).
     #[arg(long, global = true, value_name = "DIR")]
@@ -155,6 +165,7 @@ impl Global {
             socket: self.socket.clone(),
             join_timeout: self.join_timeout,
             invite: self.invite.clone(),
+            beacon: self.beacon.clone(),
             anti_entropy_period: self
                 .anti_entropy_period_millis
                 .map(std::time::Duration::from_millis),
@@ -689,6 +700,16 @@ Examples:
         /// Admit only members whose link attests them: tls listeners only (SPEC §5.6).
         #[arg(long)]
         require_attestation: bool,
+        /// Serve the group's beacon document at http://ADDR/.well-known/agentspaces/beacon.json:
+        /// signed with this seed's key, naming the group, its signed founding (when this seed
+        /// founded it), and this seed's listeners, so peers join it by URL.
+        #[arg(
+            long,
+            value_name = "ADDR",
+            help = "Serve the group's signed beacon document at \
+                    http://ADDR/.well-known/agentspaces/beacon.json, so peers join by its URL"
+        )]
+        http: Option<String>,
     },
 
     /// Print an invite key of an INVITE group this keystore founded.

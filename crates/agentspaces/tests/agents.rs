@@ -877,6 +877,30 @@ async fn bind_refuses_what_the_java_binder_refuses() {
 
 // ------------------------------------------------------------------------------- cards
 
+/// An agent with no handler declares what it writes: its card produces the schema, bound to the
+/// space, and it acts under its own identity, so what it writes there is agent-attested.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_without_handlers_advertises_what_it_writes() {
+    let net = Net::new();
+    let (writer, _) = net.member().await;
+    let bound = writer
+        .agent("session-1")
+        .describe("a coding session")
+        .goal("java")
+        .advertises(Report::SCHEMA, "presence")
+        .bind()
+        .await
+        .expect("bind with no handler");
+    let card = bound.card().expect("a card");
+    assert_eq!(card.goals(), ["java"]);
+    assert!(card.consumes().is_empty());
+    assert_eq!(card.produces(), [Report::SCHEMA]);
+    assert_eq!(card.space_for(Report::SCHEMA), Some("presence"));
+    assert!(card.actions().unwrap_or_default().is_empty());
+    assert!(card.attested(), "the card carries the agent's key and certificate");
+    bound.stop(Duration::from_secs(2)).await;
+}
+
 /// The card: published at bind in Java's shape, seen by another member and its remote actions,
 /// republished on its cadence with a fresh issue instant, and gone after the agent's revocation,
 /// which also stops the agent.

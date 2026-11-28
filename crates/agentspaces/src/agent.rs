@@ -273,6 +273,7 @@ pub struct AgentBuilder {
     publish_card: bool,
     grace: Duration,
     threads: Vec<Map>,
+    advertised: Vec<(String, String)>,
     bindings: Vec<Binding>,
     errors: Vec<String>,
 }
@@ -302,6 +303,7 @@ impl Fleet {
             publish_card: true,
             grace: DEFAULT_GRACE,
             threads: Vec::new(),
+            advertised: Vec::new(),
             bindings: Vec::new(),
             errors: Vec::new(),
         }
@@ -314,6 +316,15 @@ impl AgentBuilder {
     /// The agent's description on its card (Java `@AgentSpec.description`).
     pub fn describe(mut self, description: impl Into<String>) -> Self {
         self.description = description.into();
+        self
+    }
+
+    /// Lists on the card that the agent writes entries of `schema` to `space`, with no handler
+    /// behind it: the card's `produces` names the schema and its space bindings map it to the
+    /// space (a binding's own mapping for the same schema wins). An agent that only writes, such
+    /// as one coding session's agent writing its presence, declares what it writes this way.
+    pub fn advertises(mut self, schema: impl Into<String>, space: impl Into<String>) -> Self {
+        self.advertised.push((schema.into(), space.into()));
         self
     }
 
@@ -802,6 +813,12 @@ impl AgentBuilder {
                     react,
                     results,
                 })),
+            }
+        }
+        for (schema, space) in self.advertised {
+            push_unique(&mut produces, &schema);
+            if !space_bindings.iter().any(|(bound, _)| *bound == schema) {
+                space_bindings.push((schema, space));
             }
         }
         let actions = card::declared(actions)

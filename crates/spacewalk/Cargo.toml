@@ -33,6 +33,7 @@ path = "src/main.rs"
 
 [dependencies]
 agentspaces = { version = "0.5.0", path = "../agentspaces" }
+agentspaces-bootstrap = { version = "0.5.0", path = "../agentspaces-bootstrap" }
 agentspaces-pdt = { version = "0.5.0", path = "../agentspaces-pdt" }
 clap = { version = "4.6.7", features = ["derive", "wrap_help"] }
 ratatui = "0.30"

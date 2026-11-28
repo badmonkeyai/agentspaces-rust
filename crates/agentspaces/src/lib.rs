@@ -100,6 +100,7 @@
 
 pub mod agent;
 pub mod blocking;
+pub mod bootstrap;
 pub mod catalog;
 pub mod channel_cert;
 pub mod clock;

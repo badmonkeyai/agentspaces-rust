@@ -207,6 +207,8 @@ impl Session {
         }
         let timeout = config.join_timeout;
         let mut peer_config = config.peer_config(identity)?;
+        peer_config.bootstrap = agentspaces_bootstrap::bootstrap_for(&config)
+            .map_err(|e| agentspaces::peer::PeerError::InvalidArgument(e.to_string()))?;
         peer_config.dial_timeout = peer_config.dial_timeout.min(timeout);
         let started = Instant::now();
         let peer = match tokio::time::timeout(timeout, Peer::start(peer_config)).await {

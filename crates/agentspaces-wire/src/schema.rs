@@ -168,7 +168,7 @@ pub const AD_RECORDS: [&str; 8] = [
 ];
 
 /// The kinds an `AppCard` connects as (SPEC §6.1a.2, v0.1.32), a closed set.
-pub const APP_KINDS: [&str; 4] = ["peer", "fed", "gateway", "assembled"];
+pub const APP_KINDS: [&str; 5] = ["peer", "fed", "gateway", "assembled", "dynamic"];   // v0.1.38 adds dynamic
 /// The shapes of an `AppCard`, a closed set.
 pub const APP_SHAPES: [&str; 4] = ["web", "desktop", "static", "a2ui"];
 /// The transports of an `AppCard.Ui`, a closed set.
