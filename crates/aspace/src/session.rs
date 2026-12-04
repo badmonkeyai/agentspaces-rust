@@ -210,6 +210,11 @@ impl Session {
         peer_config.bootstrap = agentspaces_bootstrap::bootstrap_for(&config)
             .map_err(|e| agentspaces::peer::PeerError::InvalidArgument(e.to_string()))?;
         peer_config.dial_timeout = peer_config.dial_timeout.min(timeout);
+        // An invite key, or a credential the keystore keeps (aspace join-request), is presented.
+        let presents_credential = peer_config
+            .resource_hints
+            .get(agentspaces::wire::social::HINT_KEY)
+            .is_some();
         let started = Instant::now();
         let peer = match tokio::time::timeout(timeout, Peer::start(peer_config)).await {
             Ok(Ok(peer)) => peer,
@@ -225,14 +230,15 @@ impl Session {
             }
         };
         tracing::debug!(peer = peer.peer_id(), group = peer.group_id(), "joined");
-        if config.invite.is_none()
+        if !presents_credential
             && let Some(founder) = invite_only(&peer).await
             && founder != peer.peer_id()
         {
             let _ = peer.close().await;
             return Err(Failure::auth(format!(
                 "{} admits only invited peers (INVITE), and no invite was given: pass the invite \
-                 key its founder printed (aspace invite) with --invite or ASPACE_INVITE",
+                 key its founder printed (aspace invite) with --invite or ASPACE_INVITE, or ask its \
+                 workspace with aspace join-request",
                 describe_group(&config)
             )));
         }

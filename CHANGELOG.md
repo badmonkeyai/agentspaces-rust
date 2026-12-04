@@ -3,6 +3,16 @@
 All notable changes to AgentSpaces for Rust. The crates share one version,
 which follows the AgentSpaces core.
 
+## Unreleased
+
+- **Join requests.** `aspace join-request <workspace-url> --group <id>` asks a personal workspace to admit
+  this keystore's peer to an invite group, prints the verification code, waits for the owner, and keeps
+  the credential. `agentspaces_bootstrap::join_request` does the asking for any Rust client.
+- **Kept credentials.** `keystore::save_credential` and `load_credential` keep a join credential under
+  `<keystore>/credentials/<group id>` (0600; a file others may write is ignored), and
+  `Config::peer_config` presents it as the `aspace:join` hint when the peer joins that group with no
+  invite key. `aspace` no longer refuses an invite group when such a credential is presented.
+
 ## 0.7.0 (2026-11-28, with AgentSpaces 0.7.0)
 
 The first release: a Rust fleet member, the `aspace` command, and an MCP
@@ -113,8 +123,7 @@ What a dial-only member of layers 0 to 3 must do, brought up to SPEC v0.1.33:
 
 ### Content swarm, persistent data trees, and `spacewalk` (2026-11-19 to 2026-11-21)
 
-`docs/systems-engineering/srad/spacewalk.md` §10 in the AgentSpaces
-workspace is the record. A Rust member now shares files with a Java member
+A Rust member now shares files with a Java member
 or the Groovy console both ways.
 
 - **Values and the level-1 wire in `agentspaces-wire`.** `agentspaces-wire::pdt`

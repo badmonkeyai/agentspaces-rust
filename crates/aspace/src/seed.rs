@@ -544,6 +544,63 @@ pub fn invite(
     }))
 }
 
+/// `aspace join-request`: asks the workspace at `url` to admit this keystore's peer to `group`,
+/// prints the verification code, waits for the owner, and keeps the credential in the keystore.
+pub async fn join_request(
+    global: &Global,
+    url: &str,
+    group: &str,
+    name: Option<&str>,
+    note_text: Option<&str>,
+    wait: Duration,
+) -> Result<(), Failure> {
+    use agentspaces_bootstrap::join_request::{self as request, JoinRequestError, Outcome};
+    let keystore_dir = session::keystore_dir(global)?;
+    let identity = session::identity(Some(&keystore_dir), global.allow_readable_key)?;
+    let failure = |error: JoinRequestError| match error {
+        JoinRequestError::Url(_) | JoinRequestError::Refused { .. } => Failure::refused(error.to_string()),
+        JoinRequestError::Mismatch { .. } => Failure::auth(error.to_string()),
+        JoinRequestError::TimedOut(_) => Failure::timeout(error.to_string()),
+        JoinRequestError::Http(_) => Failure::error(error.to_string()),
+    };
+    let client = request::http_client().map_err(failure)?;
+    let name = name.map(str::to_owned).unwrap_or_else(|| {
+        let host = std::process::Command::new("hostname")
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .unwrap_or_default();
+        if host.is_empty() { "aspace".to_owned() } else { format!("aspace on {host}") }
+    });
+    let pending = request::post(&client, url, group, &identity, &name, note_text.unwrap_or_default())
+        .await
+        .map_err(failure)?;
+    note(format!(
+        "asked {url} to admit {} to {}; verification code {} (the owner approves only when they see the same code); waiting up to {} s",
+        identity.peer_id(),
+        pending.group,
+        pending.code,
+        wait.as_secs()
+    ));
+    match request::wait(&client, url, &pending.id, wait, Duration::from_secs(2)).await.map_err(failure)? {
+        Outcome::Approved(credential) => {
+            let path = keystore::save_credential(&keystore_dir, &pending.group, &credential)
+                .map_err(|error| Failure::error(format!("approved, but the credential was not kept: {error}")))?;
+            print_line(&json!({
+                "group": pending.group,
+                "peer": identity.peer_id(),
+                "code": pending.code,
+                "credential": path.display().to_string(),
+            }))
+        }
+        Outcome::Denied(reason) => Err(Failure::refused(format!(
+            "the owner denied the request{}",
+            reason.map(|r| format!(": {r}")).unwrap_or_default()
+        ))),
+        Outcome::Ended(status) => Err(Failure::refused(format!("the request ended: {status}"))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -514,3 +514,45 @@ fn an_invite_names_its_group_and_becomes_the_join_credential() {
         assert!(!message.contains(&text[14..]), "{message}");
     }
 }
+
+#[test]
+fn a_credential_the_keystore_keeps_is_presented_for_its_group_only() {
+    let dir = std::env::temp_dir().join(format!("aspace-cred-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let founder = Identity::generate().expect("identity");
+    let group_id = founder.peer_id().to_owned();
+    let path = agentspaces::keystore::save_credential(&dir, &format!("aspace://{group_id}"), "c1:approved")
+        .expect("kept");
+    assert_eq!(path, dir.join("credentials").join(&group_id));
+    let keystore = dir.to_string_lossy().into_owned();
+    let seeds = [("ASPACE_SEEDS", "tcp://127.0.0.1:7500")];
+    let joining = |group: &str| {
+        Config::from_vars(
+            &Overrides {
+                join: Some(format!("aspace://{group}")),
+                keystore: Some(keystore.clone()),
+                ..Overrides::default()
+            },
+            vars(&seeds),
+        )
+        .expect("resolves")
+        .peer_config(Identity::generate().expect("identity"))
+        .expect("a peer configuration")
+    };
+    let hint = joining(&group_id)
+        .resource_hints
+        .get(social::HINT_KEY)
+        .and_then(cbor::Value::as_str)
+        .map(str::to_owned);
+    assert_eq!(hint.as_deref(), Some("c1:approved"));
+    let other = Identity::generate().expect("identity");
+    assert!(joining(other.peer_id()).resource_hints.get(social::HINT_KEY).is_none(), "another group's join presents none");
+    assert!(agentspaces::keystore::credential_path(&dir, "../escape").is_none());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(joining(&group_id).resource_hints.get(social::HINT_KEY).is_none(), "a file others may write is ignored");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

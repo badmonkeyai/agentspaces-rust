@@ -739,6 +739,37 @@ Examples:
         not_after: Duration,
     },
 
+    /// Ask a personal workspace to admit this keystore's peer to one of its invite groups.
+    #[command(after_help = "\
+Posts this keystore's PeerID and public key to URL/pws/join/requests and prints the
+verification code on standard error: the workspace's owner sees the same code beside the
+request and approves it only when the codes match. Waits for the owner (--wait), then keeps the
+credential the workspace issued in KEYSTORE/credentials/<group id> (0600), and prints
+{\"group\", \"peer\", \"code\", \"credential\": <file>}. Every later command that joins
+that group with this keystore presents it. Exit 2 when the workspace refuses or the owner
+denies, 3 when the wait ends first (the request stays pending), 4 when the workspace's code
+is not this key's.
+
+Examples:
+  aspace --keystore ~/.config/agentspaces/keys join-request http://192.168.1.20:7670 --group aspace://zQm...
+  aspace --keystore ~/.config/agentspaces/keys --join aspace://zQm... --seeds tls://192.168.1.20:7672 read 'crew.Note#v1'")]
+    JoinRequest {
+        /// The workspace's URL (its web address, e.g. http://host:7670).
+        url: String,
+        /// The group to join, aspace://<id>.
+        #[arg(long, value_name = "ID")]
+        group: String,
+        /// The name the owner sees (default: aspace on <host>).
+        #[arg(long, value_name = "TEXT")]
+        name: Option<String>,
+        /// A note the owner sees.
+        #[arg(long, value_name = "TEXT")]
+        note: Option<String>,
+        /// How long to wait for the owner.
+        #[arg(long, default_value = "10m", value_parser = parse_invite_lifetime, value_name = "DURATION")]
+        wait: Duration,
+    },
+
     /// Print a shell completion script.
     #[command(after_help = "\
 Examples:

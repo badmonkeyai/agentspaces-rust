@@ -304,6 +304,13 @@ async fn run(mut cli: Cli) -> Result<(), Failure> {
             label,
             not_after,
         } => seed::invite(global, &found, label.as_deref(), not_after),
+        Command::JoinRequest {
+            url,
+            group,
+            name,
+            note,
+            wait,
+        } => seed::join_request(global, &url, &group, name.as_deref(), note.as_deref(), wait).await,
         Command::Completions { shell } => commands::completions(shell),
         Command::Man { out_dir } => commands::man(out_dir.as_deref()),
     }

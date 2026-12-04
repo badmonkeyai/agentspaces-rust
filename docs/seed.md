@@ -93,6 +93,17 @@ aspace --keystore keys/seed invite --found crew --label 'ci runners' --not-after
 {"invite":"aspace-inv1-...","group":"z7rRbb...","join":"aspace://z7rRbb...","name":"crew","label":"ci runners","notAfter":"2026-12-11T10:20:50.028Z"}
 ```
 
+A peer with no key can ask a personal workspace (the PWS) that founded the group instead:
+
+```sh
+aspace --keystore keys/runner-1 join-request http://192.168.1.20:7670 --group aspace://z7rRbb...
+```
+
+It prints a verification code on standard error, which the workspace's owner compares before approving,
+waits for them (`--wait`, 10 minutes by default), keeps the credential in `keys/runner-1/credentials/<group id>`
+(0600), and prints `{"group", "peer", "code", "credential"}`. Every later command that joins the group with
+that keystore presents the credential.
+
 Whoever holds the key passes it on any command, with `--invite` or `ASPACE_INVITE`. With no group named, the invite names it:
 
 ```sh

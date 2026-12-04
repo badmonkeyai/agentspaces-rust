@@ -1657,7 +1657,8 @@ impl Config {
     /// [`PeerConfig::from_settings`]: crate::peer::PeerConfig::from_settings
     ///
     /// With an invite key ([`Config::invite`]) the configuration carries the delegated credential
-    /// for `identity` as the `aspace:join` resource hint. A listening configuration
+    /// for `identity` as the `aspace:join` resource hint; without one, the credential the keystore
+    /// keeps for the group ([`crate::keystore::load_credential`]), if any. A listening configuration
     /// ([`Config::listening`]) needs no seed and binds [`Config::listen`]; a dial-only one binds
     /// nothing, whatever the file's `bind` says.
     pub fn peer_config(
@@ -1685,8 +1686,17 @@ impl Config {
                     .map_err(|error| refuse(format!("cannot sign a credential: {error}")))?,
             );
         }
+        // A credential the keystore keeps for this group (a join request approved, `aspace
+        // join-request`) is presented as an invite key's would be; an invite key wins.
+        let stored = match (&hints, &self.settings.keystore, self.settings.group.group_id()) {
+            (None, Some(dir), Some(group)) => crate::keystore::load_credential(dir, &group),
+            _ => None,
+        };
         let mut config = crate::peer::PeerConfig::from_checked_settings(&self.settings, identity);
         config.join_timeout = self.join_timeout;
+        if let Some(credential) = stored {
+            config.resource_hints.insert(social::HINT_KEY, credential);
+        }
         config.listen.anti_entropy_period = self.anti_entropy_period;
         if let Some(hints) = hints {
             config.resource_hints.extend(hints);

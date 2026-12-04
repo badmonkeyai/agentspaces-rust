@@ -26,7 +26,13 @@
 //! <dir>/peer.pub                          the raw 32-byte public key, 0644 less the umask
 //! <dir>/<peer-id>/<local-name>/agent.key  an agent's own key in the same forms (agent_keys)
 //! <dir>/<peer-id>/<local-name>/agent.pub
+//! <dir>/credentials/<group-id>            a join credential this peer was issued, 0600
 //! ```
+//!
+//! A credential is the text an invite group's founder (or its personal workspace, approving a join
+//! request) issued for this PeerID: [`save_credential`] keeps it, and
+//! [`Config::peer_config`](crate::config::Config::peer_config) presents it whenever the peer joins
+//! that group with this keystore.
 //!
 //! # Rules
 //!
@@ -348,6 +354,57 @@ pub fn is_safe_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
         && name != "."
         && name != ".."
+}
+
+/// Where the keystore at `dir` keeps the join credential for `group_id` (`aspace://` or bare),
+/// or `None` when the id is not one safe path component.
+pub fn credential_path(dir: &Path, group_id: &str) -> Option<PathBuf> {
+    let id = group_id.trim();
+    let id = id.strip_prefix("aspace://").unwrap_or(id);
+    is_safe_name(id).then(|| dir.join("credentials").join(id))
+}
+
+/// Keeps `credential` for `group_id` in the keystore at `dir` (0600, written atomically through
+/// [`write_key_file`]) and returns the file.
+pub fn save_credential(dir: &Path, group_id: &str, credential: &str) -> Result<PathBuf, KeystoreError> {
+    let path = credential_path(dir, group_id).ok_or_else(|| KeystoreError::Io {
+        action: "name a credential file for",
+        path: dir.join("credentials"),
+        source: io::Error::new(io::ErrorKind::InvalidInput, format!("group id {group_id:?} is not a safe name")),
+    })?;
+    let credential = credential.trim();
+    if credential.is_empty() || credential.len() > 16 * 1024 || credential.chars().any(char::is_whitespace) {
+        return Err(KeystoreError::Io {
+            action: "keep a credential in",
+            path,
+            source: io::Error::new(io::ErrorKind::InvalidInput, "a credential is one line of text, at most 16 KiB"),
+        });
+    }
+    write_key_file(&path, credential.as_bytes(), true)?;
+    Ok(path)
+}
+
+/// The join credential the keystore at `dir` keeps for `group_id`, if any. On Unix a file its
+/// group or others can write, or that another user owns, is ignored with a warning: whoever can
+/// write it chooses what this peer presents.
+pub fn load_credential(dir: &Path, group_id: &str) -> Option<String> {
+    let path = credential_path(dir, group_id)?;
+    let metadata = fs::symlink_metadata(&path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let owner = rustix::process::getuid().as_raw();
+        if metadata.uid() != owner || metadata.permissions().mode() & 0o022 != 0 {
+            tracing::warn!(path = %path.display(), "ignoring a join credential another user owns or may write");
+            return None;
+        }
+    }
+    let text = fs::read_to_string(&path).ok()?;
+    let text = text.trim();
+    (!text.is_empty() && text.len() <= 16 * 1024).then(|| text.to_owned())
 }
 
 /// Python `Identity.save_pkcs8`: writes `identity`'s private key as 48-byte PKCS#8 DER to `path`
