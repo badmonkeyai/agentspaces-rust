@@ -29,8 +29,21 @@ fn free_port() -> u16 {
 }
 
 fn get(address: &str, path: &str) -> Vec<u8> {
+    get_in_pieces(address, path, false)
+}
+
+/// A GET whose request head, `pieces` set, reaches the beacon in two writes 50 ms apart: the
+/// spoiler of a server that answered its first read alone (a 404 with no body to "GET ").
+fn get_in_pieces(address: &str, path: &str, pieces: bool) -> Vec<u8> {
     let mut stream = TcpStream::connect(address).expect("the beacon answers");
-    write!(stream, "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n").unwrap();
+    if pieces {
+        stream.write_all(b"GET ").unwrap();
+        stream.flush().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        write!(stream, "{path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n").unwrap();
+    } else {
+        write!(stream, "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n").unwrap();
+    }
     let mut response = Vec::new();
     stream.read_to_end(&mut response).unwrap();
     let at = response.windows(4).position(|w| w == b"\r\n\r\n").expect("a head") + 4;
@@ -65,6 +78,9 @@ fn a_visitor_joins_through_the_seeds_beacon_document_with_no_seed_list() {
     assert_eq!(group.id.as_deref(), Some(join.as_str()));
     assert!(group.founding.as_deref().is_some_and(|f| !f.is_empty()), "the seed's own founding travels");
     assert!(group.seeds.iter().any(|s| s.transport.as_deref() == Some("tcp")), "{:?}", group.seeds);
+    let pieces = get_in_pieces(&http, "/.well-known/agentspaces/beacon.json", true);
+    let again = BeaconDocument::parse(&pieces).expect("the document, to a request head sent in pieces");
+    assert_eq!(again.groups[0].id, group.id);
 
     let visitor_keys = scratch.path().join("visitor").display().to_string();
     let url = format!("http://{http}/.well-known/agentspaces/beacon.json");

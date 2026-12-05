@@ -5,6 +5,16 @@ which follows the AgentSpaces core.
 
 ## Unreleased
 
+- **`aspace seed --http` reads the whole request head (fix).** The beacon server answered the first read of a request alone, so a client whose request line arrived in pieces (the test's own `write!`, which writes each formatted piece, under load) got a 404 with no body, and `seed_beacon` failed about 1 run in 4 workspace runs with "EOF while parsing". It now reads to the head's blank line (4 KiB, 5 s). `seed_beacon` also sends a request in two writes 50 ms apart and expects the document.
+- **Interop audit tests no longer flake.** `rust_asks_java_and_reconciles_by_the_audit` refused any `fingerprint-mismatch`, but its own write reaches the Java node by push while the Rust peer descends it, and SPEC annex I.6 drops, counts and re-asks such an answer; it now accepts a mismatch only when a later round asked again. New spoiler test `a_set_that_moves_mid_descent_still_converges_by_the_audit` keeps the set moving through the descent. The other rare failure, `java_asks_rust_and_reconciles_by_the_audit`, was a Java node bug (a newcomer round before the card's hints were read), fixed in core `agentspaces-peering`.
+- **Workers carry the reply tag (SPEC §10.6, v0.1.39).** A take's answer carries its input's `aspace.reply`, on the completion and on every entry of a fork, unless the handler's `Reply` set it.
+- **Reply and caller-peer tags on remote calls (SPEC §10.6).** `RemoteActions::invoke` writes every input with
+  `aspace.reply=<random hex>` and `aspace.caller-peer=<this peer's id>` (`REPLY_TAG`, `CALLER_PEER_TAG`). A result
+  that carries a reply tag answers the call only when the tag is the call's; one without is correlated as before. A
+  served Spring AI Agent copies the reply tag back, and takes cancels and answers for the run only from the caller's
+  peer or its own replicas. The Java fleet agent and the Python, TypeScript and Ruby helpers do the same.
+- **Example `desk-peer`.** The Rust peer of the Spring AI Agent polyglot desk (agentspaces-springai
+  `examples/springai-agent-polyglot`): it serves the desk graph's `coach` branch and calls the desk.
 - **Join requests.** `aspace join-request <workspace-url> --group <id>` asks a personal workspace to admit
   this keystore's peer to an invite group, prints the verification code, waits for the owner, and keeps
   the credential. `agentspaces_bootstrap::join_request` does the asking for any Rust client.

@@ -21,6 +21,8 @@
 //!   a session, and the fetch by ids);
 //! - Rust asks Java: a Rust listening peer joins a Java node that already holds a space's entries
 //!   and, never pulling the space, receives them by its own audit;
+//! - a set that moves while the Rust peer descends it (its own pushes) still converges by the
+//!   audit: a fingerprint mismatch is dropped, counted, and asked again in a later round;
 //! - a member without the hint (`--no-audit` on the Java side, `PeerConfig::audit` off on the
 //!   Rust side) reconciles by today's digests, and no audit field ever reaches it.
 //!
@@ -357,6 +359,23 @@ async fn until_rust_holds(peer: &Peer, count: usize) {
     }
 }
 
+/// A fingerprint mismatch is what SPEC annex I.6 says a moved set costs: the answer is dropped,
+/// counted, and asked again in a later round, so each is followed by another root. The test's own
+/// writes reach the partner by push while the asker descends it, so a mismatch may happen; an
+/// encoding the two sides disagreed on would refuse every answer below the root, and the
+/// `ids_requested` check before this one would fail.
+fn moved_set_asked_again(asker: &agentspaces::peer::AuditCounters) {
+    let mismatches = asker
+        .refusals
+        .get("fingerprint-mismatch")
+        .copied()
+        .unwrap_or(0);
+    assert!(
+        mismatches == 0 || asker.roots_received >= 2,
+        "a mismatch with no later round: {asker:?}"
+    );
+}
+
 fn number(json: &Json, field: &str) -> u64 {
     json[field].as_u64().unwrap_or_default()
 }
@@ -414,14 +433,10 @@ async fn rust_asks_java_and_reconciles_by_the_audit() {
     assert!(asker.roots_received >= 1, "{asker:?}");
     assert!(asker.requests_sent >= 1, "{asker:?}");
     assert!(asker.ids_requested >= ENTRIES as u64, "{asker:?}");
-    for bad in [
-        "undecodable",
-        "fingerprint-mismatch",
-        "shape-mismatch",
-        "unsolicited-answer",
-    ] {
+    for bad in ["undecodable", "shape-mismatch", "unsolicited-answer"] {
         assert!(!asker.refusals.contains_key(bad), "{bad}: {asker:?}");
     }
+    moved_set_asked_again(&asker);
     let signals = java.ask("audit").await;
     assert_eq!(signals["forms"][peer.peer_id()], "TREE", "{signals}");
     assert!(number(&signals, "rootsAnswered") >= 1, "{signals}");
@@ -430,6 +445,35 @@ async fn rust_asks_java_and_reconciles_by_the_audit() {
         signals["refusals"].get("undecodable").is_none(),
         "{signals}"
     );
+    let _ = peer.close().await;
+    drop(java);
+}
+
+/// The spoiler of `rust_asks_java_and_reconciles_by_the_audit`: the Rust peer keeps writing, one
+/// entry every 25 ms for 1.5 s, so its pushes move the Java node's set while the Rust peer
+/// descends it. About one run in three drops an answer for a fingerprint mismatch; every run
+/// still brings every Java entry by the audit, and each mismatch is followed by another root.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_set_that_moves_mid_descent_still_converges_by_the_audit() {
+    let Some(classpath) = classpath_or_skip() else {
+        return;
+    };
+    let mut java = JavaNode::listen(&classpath, &[], "moving-set").await;
+    java.ask(&format!("write-tasks java- {ENTRIES}")).await;
+    let peer = rust_peer(Some(java.port), true).await;
+    const MOVES: usize = 60;
+    for k in 0..MOVES {
+        write_task(&peer, &format!("move-{k}"), k as i64).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    until_rust_holds(&peer, ENTRIES + MOVES).await;
+    until_java_holds(&mut java, ENTRIES + MOVES).await;
+    let asker = peer.counters().await.audit;
+    assert!(asker.ids_requested >= ENTRIES as u64, "{asker:?}");
+    for bad in ["undecodable", "shape-mismatch", "unsolicited-answer"] {
+        assert!(!asker.refusals.contains_key(bad), "{bad}: {asker:?}");
+    }
+    moved_set_asked_again(&asker);
     let _ = peer.close().await;
     drop(java);
 }

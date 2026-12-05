@@ -664,11 +664,25 @@ async fn serve_beacon(
             let Ok((mut socket, _)) = listener.accept().await else { return };
             let (identity, peer, name, seeds) = (identity.clone(), peer.clone(), name.clone(), seeds.clone());
             tokio::spawn(async move {
+                // The request head may arrive in pieces (a client that writes the request line in parts,
+                // or a slow link): read until its blank line, a full buffer, or the client's end, within
+                // five seconds. One read answered a request whose first piece was "GET " with a 404.
                 let mut buffer = vec![0u8; 4096];
-                let n = match tokio::time::timeout(Duration::from_secs(5), socket.read(&mut buffer)).await {
-                    Ok(Ok(n)) => n,
-                    _ => return,
-                };
+                let mut n = 0;
+                let head = tokio::time::timeout(Duration::from_secs(5), async {
+                    while n < buffer.len() && !buffer[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                        match socket.read(&mut buffer[n..]).await {
+                            Ok(0) => break,
+                            Ok(read) => n += read,
+                            Err(_) => return false,
+                        }
+                    }
+                    true
+                })
+                .await;
+                if !matches!(head, Ok(true)) {
+                    return;
+                }
                 let request = String::from_utf8_lossy(&buffer[..n]);
                 let mut words = request.split_whitespace();
                 let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));

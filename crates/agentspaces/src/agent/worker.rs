@@ -349,6 +349,8 @@ async fn run_take(run: &TakeRun, control: &Control, context: TakeContext, job: T
 /// the same space (atomically) or, with another result space, completes and then writes it
 /// there. A reply that cannot be written completes nothing (the hold lapses).
 async fn dispatch_take(run: &TakeRun, context: &TakeContext, reply: Reply) -> Result<(), String> {
+    // The answer carries its input's `aspace.reply` (SPEC §10.6, v0.1.39), unless the handler tagged it.
+    let answers = context.entry().tag(crate::remote::REPLY_TAG).map(str::to_owned);
     let taken = context.taken().lock().await;
     let results = &run.results;
     match reply.kind {
@@ -362,13 +364,14 @@ async fn dispatch_take(run: &TakeRun, context: &TakeContext, reply: Reply) -> Re
             complete(&taken, None, results.lease).await?;
             drop(taken);
             let target = results.space.clone().unwrap_or_else(|| run.space.clone());
-            write_fork(&run.label, elements, &target, results).await?;
+            write_fork(&run.label, elements, &target, results, answers.as_deref()).await?;
         }
         ReplyKind::Invalid(why) => return Err(format!("{why}; lease will lapse")),
         kind @ (ReplyKind::Entry { .. } | ReplyKind::Payload { .. }) => {
-            let (schema, payload, tags) = results
+            let (schema, payload, mut tags) = results
                 .entry_of(kind, &run.label)
                 .map_err(|why| format!("{why}; lease will lapse"))?;
+            with_reply(&mut tags, answers.as_deref());
             match &results.space {
                 None => {
                     taken
@@ -390,6 +393,15 @@ async fn dispatch_take(run: &TakeRun, context: &TakeContext, reply: Reply) -> Re
     Ok(())
 }
 
+/// Adds the input's reply tag to an answer's tags, unless the handler set one.
+fn with_reply(tags: &mut Map, answers: Option<&str>) {
+    if let Some(reply) = answers
+        && tags.get(crate::remote::REPLY_TAG).is_none()
+    {
+        tags.insert(crate::remote::REPLY_TAG, reply.to_owned());
+    }
+}
+
 async fn complete(
     taken: &Taken,
     result: Option<(&str, Value)>,
@@ -409,13 +421,15 @@ async fn write_fork(
     elements: Vec<Reply>,
     target: &Space,
     results: &Results,
+    answers: Option<&str>,
 ) -> Result<(), String> {
     for element in elements {
         match element.kind {
             ReplyKind::None => {}
             ReplyKind::Fork(_) => return Err(format!("{label} returned a fork inside a fork")),
             kind => {
-                let (schema, payload, tags) = results.entry_of(kind, label)?;
+                let (schema, payload, mut tags) = results.entry_of(kind, label)?;
+                with_reply(&mut tags, answers);
                 target
                     .write_value(&schema, payload, results.lease, tags)
                     .await
@@ -645,7 +659,7 @@ async fn dispatch_reaction(
 ) -> Result<(), String> {
     match reply.kind {
         ReplyKind::None => Ok(()),
-        ReplyKind::Fork(elements) => write_fork(label, elements, target, results).await,
+        ReplyKind::Fork(elements) => write_fork(label, elements, target, results, None).await,
         kind => {
             let (schema, payload, tags) = results.entry_of(kind, label)?;
             target

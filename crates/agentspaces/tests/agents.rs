@@ -46,7 +46,7 @@ use agentspaces::agent::{
 use agentspaces::clock::{Clock, SharedClock, SystemClock};
 use agentspaces::group::GroupSpec;
 use agentspaces::peer::Peer;
-use agentspaces::remote::RemoteActions;
+use agentspaces::remote::{RemoteActions, CALLER_PEER_TAG, REPLY_TAG};
 use agentspaces::space::{
     Attestation, EntryView, EventKind, Fleet, Lease, Space, SpaceError, Template, TypedView,
 };
@@ -1100,6 +1100,95 @@ async fn a_remote_invocation_answers_the_correlated_result_past_a_decoy() {
         .invoke_typed::<Report, Report>(&action, &report("x", "y"), PATIENCE)
         .await;
     assert!(matches!(wrong, Err(SpaceError::Entry(_))), "{wrong:?}");
+    bound.stop(Duration::from_secs(5)).await;
+}
+
+/// Every input names its call (`aspace.reply`) and its peer (`aspace.caller-peer`); a result tagged
+/// for another call is never taken, even when its fields match, and the one tagged for this call is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_remote_invocation_is_tagged_with_its_reply_and_caller_peer() {
+    let net = Net::new();
+    let (worker, _) = net.member().await;
+    let (caller, _) = net.member().await;
+    let seen: std::sync::Arc<std::sync::Mutex<Map>> = std::sync::Arc::default();
+    let seen_by_worker = seen.clone();
+    let bound = worker
+        .agent("researcher")
+        .settle(SETTLE)
+        .take(SPACE, lease("30s"), move |task: Task, ctx: TakeContext| {
+            let seen = seen_by_worker.clone();
+            async move {
+                let tags = ctx.entry().tags().clone();
+                *seen.lock().expect("seen") = tags.clone();
+                // A result for another call, with matching fields, lands first.
+                let mut decoy = Map::new();
+                decoy.insert(REPLY_TAG, "someone-else".to_owned());
+                ctx.space()
+                    .write(&report(&task.topic, "decoy"), Lease::DEFAULT_RESULT, decoy)
+                    .await?;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let reply = tags.get(REPLY_TAG).and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                Ok(Reply::from(report(&task.topic, "answer")).with_tag(REPLY_TAG, reply))
+            }
+        })
+        .action("research")
+        .produces::<Report>()
+        .bind()
+        .await
+        .expect("bind");
+    let remote = RemoteActions::new(&caller);
+    eventually("the action", || async {
+        !remote.consuming(Task::SCHEMA).await.is_empty()
+    })
+    .await;
+    let action = remote.consuming(Task::SCHEMA).await.into_iter().next().expect("an action");
+
+    let result = remote
+        .invoke(&action, cbor_map! { "topic" => "tagged", "priority" => 1 }, PATIENCE)
+        .await
+        .expect("invoke")
+        .expect("a result");
+    let answered: Report = result.decode().expect("a report");
+    assert_eq!(answered.worker, "answer", "the decoy tagged for another call was not taken");
+    let seen = seen.lock().expect("seen").clone();
+    assert_eq!(
+        seen.get(CALLER_PEER_TAG).and_then(|v| v.as_str()),
+        Some(caller.peer().peer_id())
+    );
+    assert_eq!(seen.get(REPLY_TAG).and_then(|v| v.as_str()).map(str::len), Some(32));
+    bound.stop(Duration::from_secs(5)).await;
+}
+
+/// SPEC §10.6, v0.1.39: a worker's answer carries its input's `aspace.reply` without the handler
+/// copying it, so the caller takes it by its reply tag.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_workers_answer_carries_its_inputs_reply_tag() {
+    let net = Net::new();
+    let (worker, _) = net.member().await;
+    let (caller, _) = net.member().await;
+    let bound = worker
+        .agent("researcher")
+        .settle(SETTLE)
+        .take(SPACE, lease("30s"), |task: Task, _ctx: TakeContext| async move {
+            Ok(Reply::from(report(&task.topic, "plain")))
+        })
+        .action("research")
+        .produces::<Report>()
+        .bind()
+        .await
+        .expect("bind");
+    let remote = RemoteActions::new(&caller);
+    eventually("the action", || async {
+        !remote.consuming(Task::SCHEMA).await.is_empty()
+    })
+    .await;
+    let action = remote.consuming(Task::SCHEMA).await.into_iter().next().expect("an action");
+    let result = remote
+        .invoke(&action, cbor_map! { "topic" => "copied", "priority" => 1 }, PATIENCE)
+        .await
+        .expect("invoke")
+        .expect("a result");
+    assert_eq!(result.tag(REPLY_TAG).map(str::len), Some(32), "the binder copied the reply tag");
     bound.stop(Duration::from_secs(5)).await;
 }
 

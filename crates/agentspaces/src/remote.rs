@@ -77,6 +77,13 @@
 //! learns of only after its baseline was read, is never taken for this call's answer. Every
 //! member merges the stamps it folds into its clock, so a genuine answer is always issued after
 //! its input.
+//!
+//! Every input also carries [`REPLY_TAG`] (`aspace.reply=<random hex>`) and [`CALLER_PEER_TAG`]
+//! (`aspace.caller-peer=<this peer's id>`). A result that carries a reply tag answers this call only
+//! when the tag is this call's; a result without one (a worker that copies no tags) is correlated
+//! as before. A served Spring AI Agent copies the reply tag back, and takes cancels and answers for
+//! the run only from the caller's peer or its own replicas (SPEC §10.6; the Python, TypeScript and
+//! Ruby helpers do the same).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
@@ -98,6 +105,13 @@ use crate::space::{
 
 /// The longest card text surfaced to planners and tools (Java `RemoteAction.MAX_CARD_TEXT`).
 pub const MAX_CARD_TEXT: usize = 500;
+
+/// The tag that addresses a result to one call: a worker that copies it answers only that call.
+pub const REPLY_TAG: &str = "aspace.reply";
+
+/// The tag naming the calling peer: a served Spring AI Agent takes cancels and answers for the run
+/// only from that peer or from its own replicas.
+pub const CALLER_PEER_TAG: &str = "aspace.caller-peer";
 
 /// How many results present before an invocation are noted (Java's `readAll(..., 1_000)`).
 const BASELINE_LIMIT: usize = 1000;
@@ -625,13 +639,17 @@ impl RemoteActions {
             .collect();
         // The watch starts before the write, so no result can slip between them.
         let mut events = results.watch(&template).await?;
+        let reply = agentspaces_wire::crypto::port()
+            .random_bytes(16)
+            .map(|bytes| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
+            .unwrap_or_default();
+        let mut tags = action.address_tags();
+        if !reply.is_empty() {
+            tags.insert(REPLY_TAG, reply.clone());
+        }
+        tags.insert(CALLER_PEER_TAG, self.fleet.peer().peer_id().to_owned());
         let input_id = tasks
-            .write_value(
-                &action.consumes,
-                input.clone(),
-                self.write_lease,
-                action.address_tags(),
-            )
+            .write_value(&action.consumes, input.clone(), self.write_lease, tags)
             .await?;
         let written = tasks
             .get(&input_id)
@@ -639,7 +657,11 @@ impl RemoteActions {
             .map(|view| view.issued().to_owned());
         let answers = |candidate: &EntryView| {
             issued_after(candidate.issued(), written.as_deref())
-                && self.correlation.matches(&input, candidate.payload())
+                && match candidate.tag(REPLY_TAG) {
+                    // a result addressed to a call answers that call alone
+                    Some(tagged) => !reply.is_empty() && tagged == reply,
+                    None => self.correlation.matches(&input, candidate.payload()),
+                }
         };
         let found = |result: Option<EntryView>| Invocation {
             input_id: input_id.clone(),
