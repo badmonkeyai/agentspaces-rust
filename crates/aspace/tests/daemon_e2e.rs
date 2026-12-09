@@ -43,8 +43,7 @@
 //! when it fails; every `aspace` runs with `HOME`, `XDG_CONFIG_HOME`, `XDG_RUNTIME_DIR`, and
 //! `TMPDIR` in a scratch directory.
 
-#[macro_use]
-mod support;
+use crate::support;
 
 use std::os::unix::fs::FileTypeExt as _;
 use std::os::unix::fs::PermissionsExt as _;

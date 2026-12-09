@@ -19,7 +19,7 @@
 //! certificates, at the level of the pure checks). Ed25519 is deterministic, so every signature
 //! matches byte for byte.
 
-mod common;
+use crate::common;
 
 use agentspaces_wire::cbor::{self, Map, Value};
 use agentspaces_wire::crypto;

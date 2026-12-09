@@ -28,7 +28,7 @@
 //!   admission of an honest newcomer;
 //! - a member with two links stays reachable on the older one when the newer one closes.
 
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

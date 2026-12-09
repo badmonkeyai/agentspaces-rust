@@ -18,7 +18,7 @@
 //! relay vectors, `test_robustness.py`'s frame filter), plus the attested and session paths of
 //! `decode_frame_detailed` as the Ruby and TypeScript clients define them.
 
-mod common;
+use crate::common;
 
 use agentspaces_wire::bodies::{
     self, AGGREGATE_CAPABILITY, Aggregate, FRAME_KINDS, KIND_CHANNEL_HELLO, KIND_GROUP_AD,

@@ -15,7 +15,7 @@
 //! The piece exchange of the content swarm between Rust members: a listening hub and dial-only
 //! members, so pieces move from one dial-only member to another through the hub's relay.
 
-mod support;
+use crate::support;
 
 use std::path::PathBuf;
 use std::sync::Arc;

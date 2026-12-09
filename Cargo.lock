@@ -23,6 +23,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "trybuild",
  "x509-parser",
  "zeroize",
 ]
@@ -46,12 +47,9 @@ dependencies = [
 name = "agentspaces-derive"
 version = "0.5.0"
 dependencies = [
- "agentspaces",
  "proc-macro2",
  "quote",
- "serde",
  "syn 2.0.119",
- "trybuild",
 ]
 
 [[package]]
@@ -1951,6 +1949,15 @@ dependencies = [
  "log",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "model-wire-peer"
+version = "0.5.0"
+dependencies = [
+ "agentspaces",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

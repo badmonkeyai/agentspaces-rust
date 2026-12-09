@@ -33,7 +33,7 @@
 //! - a peer whose configured hints carry `wire.horizon` with another value than `1` does not
 //!   apply the per-entry horizon it does not advertise.
 
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 use std::time::Duration;

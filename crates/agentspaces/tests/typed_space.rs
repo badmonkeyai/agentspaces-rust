@@ -24,7 +24,7 @@
 //! claim them; a template of another schema and a value with no payload form are refused before
 //! anything happens.
 
-mod support;
+use crate::support;
 
 use std::collections::BTreeMap;
 use std::pin::Pin;

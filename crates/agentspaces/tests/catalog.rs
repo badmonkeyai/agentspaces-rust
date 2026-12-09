@@ -24,7 +24,7 @@
 //! schema, reaches a replica, and answers its result; a schema several offerings consume is
 //! ambiguous; and a call to an offering the fleet no longer offers is refused.
 
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 use std::time::Duration;

@@ -31,7 +31,7 @@
 //!   holder signed it, under a claim that verifies and names exactly the entry and space, and is
 //!   not revoked (SPEC §7.4, the settle guarantee).
 
-mod common;
+use crate::common;
 
 use agentspaces_wire::audit::{
     self, DigestBody, FormError, IDS_MAX, SESSION_EXCHANGES_MAX, TREE_NODES_MAX, TreeNode,

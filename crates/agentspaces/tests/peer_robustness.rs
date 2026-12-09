@@ -19,7 +19,7 @@
 //! verbs: writes, probes, the relay hint, CHANNEL_HELLO, pipes, pulls, advertisements, and the
 //! send-overflow path.
 
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 use std::time::Duration;

@@ -21,10 +21,9 @@
 //! the tools, a registered type gives a tool its schema, a cancelled call leaves its task
 //! leased, and a stopping gateway answers its waiting calls and refuses later ones.
 
-#[path = "../../agentspaces/tests/support/mod.rs"]
-mod support;
+use crate::support;
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::time::Duration;

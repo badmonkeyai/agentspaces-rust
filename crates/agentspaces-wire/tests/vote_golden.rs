@@ -19,7 +19,7 @@
 //! a `permits` answer narrows, and a forged voter field never counts. Ballots and proposals
 //! written here go through the real write path (`records::entry_state`) and the real fold.
 
-mod common;
+use crate::common;
 
 use agentspaces_wire::cbor::{self, Map, Value};
 use agentspaces_wire::fold::{FoldContext, FoldOutcome, SpaceStore};

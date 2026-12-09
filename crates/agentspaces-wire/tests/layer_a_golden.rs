@@ -18,7 +18,7 @@
 //! deterministic signatures, the derived ids match, and the adversarial nesting vector is
 //! refused.
 
-mod common;
+use crate::common;
 
 use agentspaces_wire::cbor::{self, CborError, Value};
 use agentspaces_wire::crypto;

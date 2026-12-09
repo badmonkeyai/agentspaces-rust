@@ -47,8 +47,7 @@
 //!
 //! Every process a test starts is killed when the test ends, also when it fails.
 
-#[macro_use]
-mod support;
+use crate::support;
 
 use std::net::SocketAddr;
 use std::process::Command;

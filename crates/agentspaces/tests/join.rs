@@ -17,7 +17,7 @@
 //! (settings, keystore identity, default dialers, system clock), `Peer::join` over `tcp` and over
 //! attested `tls`, `Peer::join_from_env` in a child process with its own environment, and the
 //! refusals that stop a join before anything is dialed. One ignored test joins the Java seed over
-//! attested TLS (`cargo test -p agentspaces --test join -- --ignored`).
+//! attested TLS (`cargo test -p agentspaces --test integration join:: -- --ignored`).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -587,7 +587,7 @@ async fn a_peer_joins_from_the_environment() {
     command.args([
         "--ignored",
         "--exact",
-        "join_from_env_child",
+        "join::join_from_env_child",
         "--nocapture",
         "--test-threads=1",
     ]);

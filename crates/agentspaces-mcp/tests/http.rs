@@ -20,10 +20,9 @@
 //! tokens against a test key set (expiry, audience, issuer, signature, key rotation with a
 //! rate-limited reload), and token files refused when group or others may read them.
 
-#[path = "../../agentspaces/tests/support/mod.rs"]
-mod support;
+use crate::support;
 
-mod common;
+use crate::common;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;

@@ -33,7 +33,7 @@
 //! agent-attested, and Java reads the results and the completions. It passes with a note when
 //! Java cannot run, unless `ASPACE_INTEROP_REQUIRED=1`.
 
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

@@ -15,6 +15,7 @@
 
 [package]
 name = "agentspaces-pdt"
+autotests = false
 description = "Persistent data trees for AgentSpaces in Rust: refs over the content swarm, and the file share"
 version.workspace = true
 edition.workspace = true
@@ -38,3 +39,7 @@ workspace = true
 [dev-dependencies]
 serde_json = "1.0.154"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros", "process", "io-util"] }
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"

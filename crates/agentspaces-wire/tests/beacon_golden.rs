@@ -20,7 +20,7 @@
 //! their foundings verified, seeds of schemes the client cannot dial are skipped, and every
 //! beacon vector of annex I gets its verdict.
 
-mod common;
+use crate::common;
 
 use agentspaces_wire::beacon::{
     BeaconDocument, BeaconError, DocumentSeed, FORBIDDEN_PARAMETERS, Group, MAX_DOCUMENT_BYTES,

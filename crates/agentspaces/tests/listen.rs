@@ -21,7 +21,7 @@
 //! and a remote call between two peers, a late joiner that catches up by anti-entropy, and a
 //! large payload written by a peer that leaves at once and read by another.
 
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 use std::time::Duration;

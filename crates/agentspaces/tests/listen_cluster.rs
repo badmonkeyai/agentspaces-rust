@@ -17,7 +17,7 @@
 //! one group: the second dials the first and replicates what it carries, and when the first is
 //! killed the dial-only members fail over to the second and keep working.
 
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 use std::time::Duration;

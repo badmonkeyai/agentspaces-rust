@@ -15,6 +15,7 @@
 
 [package]
 name = "agentspaces-bootstrap"
+autotests = false
 description = "AgentSpaces for Rust: the bootstrap locators (beacon URL, beacon document, DNS TXT, SRV, DNS-SD, Kubernetes, multicast) that find a group's first seeds, as the Java agentspaces-bootstrap does."
 version.workspace = true
 edition.workspace = true
@@ -43,3 +44,7 @@ workspace = true
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "test-util", "io-util"] }
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"

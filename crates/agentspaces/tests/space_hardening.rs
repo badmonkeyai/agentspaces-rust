@@ -31,7 +31,7 @@
 //!   before it decodes; a won take keeps the payload it found.
 //! - The blocking facade's subscriptions run their handlers on a thread of their own.
 
-mod support;
+use crate::support;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

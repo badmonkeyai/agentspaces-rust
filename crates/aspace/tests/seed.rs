@@ -21,7 +21,7 @@
 //! listeners come from flags, variables, or the fleet file's `bind` and `advertise`, and every
 //! refusal names its flag, variable, or key.
 
-mod support;
+use crate::support;
 
 use serde_json::Value as Json;
 use support::*;

@@ -19,7 +19,7 @@ examples/two-peers/two-peers.sh
 
 It works in a scratch directory with its own `HOME`, so no keystore or fleet file of yours is touched, and prints each command before it runs it, as you would type it there. `PORT=7711` picks another port (`PORT=0` lets the system choose), `ASPACE=/path/to/aspace` runs another binary, and `KEEP=1` keeps the scratch directory and its logs. It stops every process it started, also when a step fails or you press Ctrl-C.
 
-[`verify.sh`](verify.sh) runs it and checks each step of the transcript, exiting non-zero on any mismatch; `cargo test -p aspace --test two_peers` runs that with the build's `aspace`, so it needs no Java or anything else.
+[`verify.sh`](verify.sh) runs it and checks each step of the transcript, exiting non-zero on any mismatch; `cargo test -p aspace --test integration two_peers::` runs that with the build's `aspace`, so it needs no Java or anything else.
 
 ## What it prints
 

@@ -23,7 +23,7 @@
 //! watcher; agent-signed entries, claims, and completions and the two-key rule; the live
 //! re-check of a take's stale candidates; and the blocking facade.
 
-mod support;
+use crate::support;
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};

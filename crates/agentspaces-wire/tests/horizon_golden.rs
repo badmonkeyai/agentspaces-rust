@@ -20,7 +20,7 @@
 //! with the vector's row as a whole, every field and value exactly; the horizon cases are judged
 //! over real state maps too, as the sweep and the door judge them.
 
-mod common;
+use crate::common;
 
 use agentspaces_wire::cbor::{Map, Value};
 use agentspaces_wire::cbor_map;

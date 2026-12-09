@@ -187,11 +187,10 @@ async fn under_require_a_chain_that_answers_nothing_fails_the_start() {
             ..LocatePolicy::default()
         },
     ));
-    let error = Peer::start(config)
-        .await
-        .err()
-        .expect("the start fails")
-        .to_string();
+    let error = match Peer::start(config).await {
+        Ok(_) => panic!("the start fails"),
+        Err(error) => error.to_string(),
+    };
     assert!(error.contains("bootstrap.require"), "{error}");
     assert!(
         error.contains("url"),

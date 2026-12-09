@@ -601,46 +601,6 @@ pub async fn join_request(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use agentspaces::config::Origin;
-
-    fn listener(scheme: &str, bind: &str, advertise: Option<&str>) -> ListenAddress {
-        ListenAddress {
-            scheme: scheme.to_owned(),
-            bind: bind.to_owned(),
-            advertise: advertise.map(str::to_owned),
-            origin: Origin::Default,
-        }
-    }
-
-    #[test]
-    fn a_seed_knows_its_own_address_among_its_seeds() {
-        let own = listener("tcp", "127.0.0.1:7700", None);
-        assert!(same_address(&Seed::new("127.0.0.1", 7700, "tcp"), &own));
-        assert!(same_address(&Seed::new("localhost", 7700, "tcp"), &own));
-        assert!(!same_address(&Seed::new("127.0.0.1", 7701, "tcp"), &own));
-        assert!(!same_address(&Seed::new("127.0.0.1", 7700, "tls"), &own));
-        assert!(!same_address(&Seed::new("10.0.0.2", 7700, "tcp"), &own));
-        let wildcard = listener("tls", "0.0.0.0:7500", Some("seed.example.com:7500"));
-        assert!(same_address(
-            &Seed::new("127.0.0.1", 7500, "tls"),
-            &wildcard
-        ));
-        assert!(same_address(
-            &Seed::new("seed.example.com", 7500, "tls"),
-            &wildcard
-        ));
-        assert!(!same_address(
-            &Seed::new("other.example.com", 7500, "tls"),
-            &wildcard
-        ));
-        let any_port = listener("tcp", "127.0.0.1:0", None);
-        assert!(!same_address(&Seed::new("127.0.0.1", 0, "tcp"), &any_port));
-    }
-}
-
 /// Serves the group's beacon document over HTTP (GET and HEAD of the well-known path only),
 /// rebuilt and signed at each request so it names the seed's current founding and listeners.
 async fn serve_beacon(
@@ -732,5 +692,45 @@ struct BeaconTask(tokio::task::JoinHandle<()>);
 impl Drop for BeaconTask {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agentspaces::config::Origin;
+
+    fn listener(scheme: &str, bind: &str, advertise: Option<&str>) -> ListenAddress {
+        ListenAddress {
+            scheme: scheme.to_owned(),
+            bind: bind.to_owned(),
+            advertise: advertise.map(str::to_owned),
+            origin: Origin::Default,
+        }
+    }
+
+    #[test]
+    fn a_seed_knows_its_own_address_among_its_seeds() {
+        let own = listener("tcp", "127.0.0.1:7700", None);
+        assert!(same_address(&Seed::new("127.0.0.1", 7700, "tcp"), &own));
+        assert!(same_address(&Seed::new("localhost", 7700, "tcp"), &own));
+        assert!(!same_address(&Seed::new("127.0.0.1", 7701, "tcp"), &own));
+        assert!(!same_address(&Seed::new("127.0.0.1", 7700, "tls"), &own));
+        assert!(!same_address(&Seed::new("10.0.0.2", 7700, "tcp"), &own));
+        let wildcard = listener("tls", "0.0.0.0:7500", Some("seed.example.com:7500"));
+        assert!(same_address(
+            &Seed::new("127.0.0.1", 7500, "tls"),
+            &wildcard
+        ));
+        assert!(same_address(
+            &Seed::new("seed.example.com", 7500, "tls"),
+            &wildcard
+        ));
+        assert!(!same_address(
+            &Seed::new("other.example.com", 7500, "tls"),
+            &wildcard
+        ));
+        let any_port = listener("tcp", "127.0.0.1:0", None);
+        assert!(!same_address(&Seed::new("127.0.0.1", 0, "tcp"), &any_port));
     }
 }

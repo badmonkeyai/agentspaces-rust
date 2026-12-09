@@ -19,7 +19,7 @@
 //! its key), as the Ruby gem's `session_test.rb` and the TypeScript client's `session.test.ts`
 //! cover them.
 
-mod common;
+use crate::common;
 
 use agentspaces_wire::bodies::channel_hello_body;
 use agentspaces_wire::cbor::{self, Map, Value};

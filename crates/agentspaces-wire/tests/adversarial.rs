@@ -20,7 +20,7 @@
 //! Hostile states and claims go through the real fold ([`SpaceStore`]); the receivers' clocks
 //! are pinned, and a vector refused for its own reason is refused at every clock tried.
 
-mod common;
+use crate::common;
 
 use agentspaces_wire::cbor::{self, Map, Value};
 use agentspaces_wire::crypto::{self, x25519_scalar_from_pkcs8};

@@ -96,6 +96,12 @@
 //! ([`remote`]: listed, invoked, and their results correlated), and the fleet catalogue
 //! ([`catalog`]: the remote actions folded into named offerings, as every AgentSpaces gateway
 //! names them). The `aspace` command is built on these three.
+//!
+//! # Models and conversations
+//!
+//! [`models`] calls a model another peer serves, streams its answer, and serves a model of this
+//! peer's own, over the records and protocol of the Java model servers and clients; [`sessions`]
+//! keeps a conversation in the session log every framework reads.
 #![forbid(unsafe_code)]
 
 pub mod agent;
@@ -110,8 +116,10 @@ pub mod entry;
 pub mod group;
 pub mod json;
 pub mod keystore;
+pub mod models;
 pub mod peer;
 pub mod remote;
+pub mod sessions;
 pub mod space;
 pub mod transport;
 pub mod ttl;

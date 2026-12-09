@@ -27,7 +27,7 @@
 //! - when both complete before either hears of the other, the shared state keeps one completion
 //!   and the duplicate is counted once, where the winning claim is held (rule three).
 
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 use std::time::Duration;

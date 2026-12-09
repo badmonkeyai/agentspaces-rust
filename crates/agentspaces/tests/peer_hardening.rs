@@ -16,7 +16,7 @@
 //! Regression tests of the dial-only peer (parity with the Java node, concurrency, and
 //! security): each drives the peer against the scripted in-memory seed of `support`.
 
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};

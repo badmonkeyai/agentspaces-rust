@@ -20,7 +20,7 @@
 //! is refused under either founder setting, and hostile or malformed records are refused
 //! without panicking.
 
-mod common;
+use crate::common;
 
 use agentspaces_wire::cbor::{self, Map, Value};
 use agentspaces_wire::crypto;

@@ -19,7 +19,7 @@
 //! template test, and edge cases whose verdicts the Java `FieldFilter`, `Matchers.decimal`, and
 //! `Double.toString` (JDK 25) gave when run over them.
 
-mod common;
+use crate::common;
 
 use agentspaces_wire::cbor::{Map, Value};
 use agentspaces_wire::filters::{

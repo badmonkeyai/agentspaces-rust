@@ -1214,7 +1214,7 @@ async fn s6b_a_killed_worker_lets_the_task_reappear_for_the_java_agent() {
         .args([
             "--ignored",
             "--exact",
-            "s6b_child_worker",
+            "interop_agents::s6b_child_worker",
             "--nocapture",
             "--test-threads=1",
         ])

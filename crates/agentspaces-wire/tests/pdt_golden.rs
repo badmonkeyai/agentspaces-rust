@@ -16,7 +16,7 @@
 //! The persistent-data-tree vectors of annex H, rebuilt from the inputs of Java's
 //! `agentspaces-pdt` `golden/PdtVectors`, byte for byte.
 
-mod common;
+use crate::common;
 
 use agentspaces_wire::cbor::Value;
 use agentspaces_wire::pdt::champ::PMap;

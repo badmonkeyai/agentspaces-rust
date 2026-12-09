@@ -18,7 +18,7 @@
 //! vector generator's. The `audit_conformance` example writes the same rows for the
 //! conformance harness's table.
 
-mod audit_fold;
+use crate::audit_fold;
 
 use std::sync::OnceLock;
 

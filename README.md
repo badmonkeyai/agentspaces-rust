@@ -302,9 +302,9 @@ members  4 (1 reachable)
 Run it, or check it:
 
 ```sh
-cargo install --locked --path crates/aspace     # once, from the repository root
-examples/two-peers/two-peers.sh                 # prints each command, then what it printed
-cargo test -p aspace --test two_peers           # runs examples/two-peers/verify.sh; needs nothing else
+cargo install --locked --path crates/aspace          # once, from the repository root
+examples/two-peers/two-peers.sh                      # prints each command, then what it printed
+cargo test -p aspace --test integration two_peers::  # runs examples/two-peers/verify.sh; needs nothing else
 ```
 
 What to know:
@@ -613,6 +613,74 @@ agentspaces:
 
 A plain `tcp` seed is refused unless it is on loopback or the profile is `dev-local`, since `tcp` signs every frame but encrypts nothing.
 
+## Models and conversations
+
+The fleet's model service and session log speak the records of the Java model servers and clients (Spring AI's and LangChain4j's `FleetChatModel`, `ModelServer`, and session stores), so a Rust peer calls a model a Spring worker serves, serves its own model to any of them, and continues a conversation another framework started. Messages are `WireMessage` structs; a `Reply` holds the answer's message whole, reasoning parts and provider signatures included.
+
+**Call a model.** `ModelClient::chat` writes a `ModelRequest` into the `model-requests` space and takes the `ModelResponse` the first trusted server writes (any group member by default; `with_trust` narrows it). The caller needs no provider key, and a server that dies mid-call lets its take lapse for another:
+
+```rust
+use agentspaces::models::{ModelClient, StreamEvent, WireMessage};
+
+let models = ModelClient::new(&fleet);
+let question = WireMessage::user("Which way to Basel?");
+let reply = models.chat("thinker", &[question.clone()], None, &[]).await?;
+println!("{} (served by {})", reply.text(), reply.served_by);
+// Hand the reply back as it came: its reasoning and signature travel with it.
+let next = [question, reply.message.clone(), WireMessage::user("And after that?")];
+let reply = models.chat("thinker", &next, None, &[]).await?;
+
+// Streamed: text and reasoning deltas in order; a restart when another server takes over.
+let mut stream = models.stream("thinker", &[WireMessage::user("Tell me more")], None, &[]).await?;
+while let Some(event) = stream.next().await {
+    match event? {
+        StreamEvent::Text(text) => print!("{text}"),
+        StreamEvent::Restart { .. } => println!("\n(the server changed; starting over)"),
+        StreamEvent::Done(reply) => println!("\n[{:?}]", reply.usage),
+        _ => {}
+    }
+}
+```
+
+`stream.cancel().await`, dropping the stream, or the timeout (60 s by default, `with_timeout`) writes a `ModelCancel`, and the server stops. The model's tool calls come back in `reply.tool_calls()` for the caller to run.
+
+**Keep a conversation.** `Sessions` keeps the session log in the `conversations` space under the lock the Java stores use (one `SessionEventRecord` per message, the next `seq`, one `version` per append). `messages` answers the active view (after the newest compaction boundary, with the events it keeps), and `turn` sends the history and the new line to a model and appends both:
+
+```rust
+use agentspaces::sessions::Sessions;
+
+let sessions = Sessions::new(&fleet).with_agent("planner");
+let turn = sessions.turn("trip-42", &models, "thinker", &[WireMessage::user("Book the 08:12")]).await?;
+println!("{} (events {:?})", turn.reply.text(), turn.seqs);
+for message in sessions.messages("trip-42").await? {
+    println!("{}: {}", message.role, message.content());
+}
+sessions.delete("trip-42").await?;
+```
+
+**Serve a model.** `ModelServer` takes the requests for the models it names, stamps a `ModelAttempt`, renews its take at a third of the lease while the host's function works, and completes the take with the answer, or with an error response naming the failure. A streamed request gets `ModelChunk`s, one per `Deltas::send`. The server never runs tools:
+
+```rust
+use agentspaces::models::{Answer, Delta, ModelServer, Served, StreamEnd, WirePart, WireUsage};
+
+let server = ModelServer::builder(&fleet)
+    .model("edge-thinker", Served::new(|call| async move {
+        let answer = local_model(&call.messages).await.map_err(|e| e.to_string())?;
+        Ok(Answer::text(answer).with_usage(WireUsage::new(3, 5, 8)))
+    })
+    .streaming(|call, deltas| async move {
+        deltas.text("Thinking it over: ").await;
+        deltas.send(vec![Delta::Text(call.last_user_text()),
+                         Delta::part(WirePart::reasoning("it was short", None))]).await;
+        Ok(StreamEnd::default())
+    }))
+    .start()?;
+// ...
+server.stop(std::time::Duration::from_secs(5)).await;
+```
+
+`examples/model-wire-peer` is the peer the cross-language test drives: `cargo run -p model-wire-peer -- 127.0.0.1:7500 <founding text>` serves `rust-thinker` and answers `chat`, `stream`, `turn`, and `read` commands, one JSON object per line.
+
 ## The cross-language guarantee
 
 A Rust member is a member like any other, so the repository proves it against the reference in two ways.
@@ -625,6 +693,8 @@ A Rust member is a member like any other, so the repository proves it against th
 - A coverage test fails when a vector is neither tested nor listed as skipped with its reason.
 
 **The audit vectors.** `crates/agentspaces-wire/tests/audit-vectors.json` is a copy of the specification's vectors for the fingerprinted trie of SPEC annex I.6. This crate's trie, partner answers, and asker fold all 32 sets and 9 descents, and all 1,255 rows agree.
+
+**The model-service records.** `crates/agentspaces/tests/model_wire_golden.rs` reads the golden vectors of the Java `agentspaces-model-wire` module (from the AgentSpaces workspace beside this repository; skipped when it is absent unless `ASPACE_INTEROP_REQUIRED=1`): each of the 11 records decodes strictly, reads into its Rust struct, and writes the same bytes back.
 
 **Around a Rust seed.** `crates/aspace/tests/clients_seed.rs` starts `aspace seed` and joins the Python, TypeScript, and Ruby clients (each through its public API, the drivers in `interop/clients`) and a Rust peer to it, over `tcp` (the group joined by id) and over `tls` with required attestation:
 
@@ -677,10 +747,10 @@ ASPACE_INTEROP_REQUIRED=1 cargo test --workspace
 ```
 
 - With `ASPACE_INTEROP_REQUIRED=1`, the MCP client tests need Node and Ruby too, as [CONTRIBUTING.md](CONTRIBUTING.md) lists under "The cross-language suites", and the Rust-seed test needs the Python, TypeScript, and Ruby clients beside this repository ([interop/clients](interop/clients/README.md) says how it finds them).
-- `cargo test -p aspace --test two_peers` runs the two-peer example with nothing but the build's `aspace`.
+- `cargo test -p aspace --test integration two_peers::` runs the two-peer example with nothing but the build's `aspace`.
 - Three more Java checks are opt-in: `cargo test --workspace -- --ignored java`.
 - `quickstart/verify.sh` runs the quick start end to end in a scratch copy of the repository.
-- The audit vectors (SPEC annex I.6) are checked by `cargo test -p agentspaces-wire --test audit_vectors`. For the cross-language conformance table, the `audit_conformance` example writes the same rows as JSON, one `"agree"` or `"disagree: ..."` per row:
+- The audit vectors (SPEC annex I.6) are checked by `cargo test -p agentspaces-wire --test integration audit_vectors::`. For the cross-language conformance table, the `audit_conformance` example writes the same rows as JSON, one `"agree"` or `"disagree: ..."` per row:
 
 ```sh
 cargo run -q -p agentspaces-wire --example audit_conformance -- <audit-vectors.json> <out/audit-rust.json>

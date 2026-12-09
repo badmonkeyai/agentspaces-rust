@@ -15,7 +15,7 @@
 //! `aspace seed --http` serves the group's signed beacon document, and a visitor that knows only
 //! the group's id and that URL joins through the bootstrap chain, with no `--seeds`.
 
-mod support;
+use crate::support;
 
 use std::io::{Read, Write};
 use std::net::TcpStream;

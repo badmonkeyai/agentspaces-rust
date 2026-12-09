@@ -29,6 +29,16 @@ repository = "https://github.com/badmonkeyai/agentspaces-rust"
 homepage = "https://github.com/badmonkeyai/agentspaces-rust"
 readme = "README.md"
 
+# Debug builds keep file and line numbers (panics and backtraces still point at the source line)
+# but not full debugger info, and dependencies carry none: full debug info was about a third of
+# the target folder. For a debugger session, build with
+# `--config 'profile.dev.debug="full"'`.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 

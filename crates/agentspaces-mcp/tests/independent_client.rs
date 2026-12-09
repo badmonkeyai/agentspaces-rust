@@ -38,10 +38,9 @@
 //! is missing, unless `ASPACE_INTEROP_REQUIRED=1`. The driver is killed when the test ends,
 //! also when it fails.
 
-#[path = "../../agentspaces/tests/support/mod.rs"]
-mod support;
+use crate::support;
 
-mod common;
+use crate::common;
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::SocketAddr;

@@ -15,6 +15,7 @@
 
 [package]
 name = "agentspaces"
+autotests = false
 description = "AgentSpaces for Rust: join a peer-to-peer fleet of agents, share a replicated space, take work, and call other agents."
 version.workspace = true
 edition.workspace = true
@@ -57,3 +58,9 @@ workspace = true
 hex = "0.4.3"
 serde_json = "1.0.154"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "test-util"] }
+# The derive macro's compile-fail cases (tests/ui) run here, through the crate that re-exports it.
+trybuild = "1.0.122"
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"

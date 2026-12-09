@@ -256,12 +256,13 @@ impl RemoteAction {
     /// `aspace.action=<agent>.<action>`; every other action is invoked untagged.
     pub fn address_tags(&self) -> Map {
         let mut tags = Map::new();
-        if let Some(declared) = self.declared.as_ref() {
-            if declared.kind == ads::ACTION_EMBABEL && declared.space.is_some() {
-                let local = self.card.agent().rsplit('/').next().unwrap_or("").to_owned();
-                let name = declared.name.split('(').next().unwrap_or("").to_owned();
-                tags.insert("aspace.action", format!("{local}.{name}"));
-            }
+        if let Some(declared) = self.declared.as_ref()
+            && declared.kind == ads::ACTION_EMBABEL
+            && declared.space.is_some()
+        {
+            let local = self.card.agent().rsplit('/').next().unwrap_or("").to_owned();
+            let name = declared.name.split('(').next().unwrap_or("").to_owned();
+            tags.insert("aspace.action", format!("{local}.{name}"));
         }
         tags
     }

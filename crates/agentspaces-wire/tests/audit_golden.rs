@@ -20,7 +20,7 @@
 //! refuse is refused for its own form rule, by the named reader and by every reader of its frame
 //! kind, although its bytes are otherwise well formed.
 
-mod common;
+use crate::common;
 
 use agentspaces_wire::audit::{
     self, BUDGET_DEFAULT, DigestBody, FormError, PullRespBody, TreeForm, TreeNode,

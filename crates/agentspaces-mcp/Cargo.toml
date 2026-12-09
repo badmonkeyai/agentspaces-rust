@@ -15,6 +15,7 @@
 
 [package]
 name = "agentspaces-mcp"
+autotests = false
 description = "The fleet catalogue as Model Context Protocol tools, over rmcp (AgentSpaces for Rust)"
 version.workspace = true
 edition.workspace = true
@@ -61,3 +62,7 @@ schemars = "1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "test-util"] }
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"

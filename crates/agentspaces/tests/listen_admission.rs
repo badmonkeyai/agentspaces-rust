@@ -22,7 +22,7 @@
 //! while a group founded from text serves no founding; and floods of rumors, oversized digests,
 //! relay frames for strangers, and admissions stay bounded and counted with no panic.
 
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 use std::time::Duration;

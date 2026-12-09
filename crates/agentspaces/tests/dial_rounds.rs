@@ -27,7 +27,7 @@
 //! - a dial-only peer's own write whose rumor its link lost reaches its Rust seed by the seed's
 //!   rounds, which reach dial-only links too (owner decision of 2026-11-23).
 
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 use std::time::Duration;

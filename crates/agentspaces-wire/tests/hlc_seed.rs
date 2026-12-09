@@ -20,7 +20,7 @@
 //! every other text, and seeds parse and refuse as `seed.py` does (`test_tls.py`'s seed cases and
 //! the edges recorded from `parse_seed`).
 
-mod common;
+use crate::common;
 
 use agentspaces_wire::beacon;
 use agentspaces_wire::cbor::Value;

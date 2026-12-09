@@ -26,7 +26,7 @@
 //! `+` and leading zeros, `Instant` prints its fraction in groups of three, and `Duration`
 //! normalises to hours, minutes, and seconds.
 
-mod common;
+use crate::common;
 
 use agentspaces_wire::cbor::{self, Map, Value};
 use agentspaces_wire::cbor_map;

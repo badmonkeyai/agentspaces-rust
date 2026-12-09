@@ -21,7 +21,7 @@
 //! the join, the freeze rule, the space and dot bindings, the claim bounds, take candidates, and
 //! the entry bound. Each replica's clock is pinned at the vector's instant.
 
-mod common;
+use crate::common;
 
 use agentspaces_wire::cbor::{self, Map, Value};
 use agentspaces_wire::fold::{

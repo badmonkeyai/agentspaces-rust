@@ -29,7 +29,7 @@ The TypeScript client's take ends the settle window after its claim at the first
 ## Running the test
 
 ```sh
-cargo test -p aspace --test clients_seed
+cargo test -p aspace --test integration clients_seed::
 ```
 
 It finds the clients in the checkouts beside this repository (`../agentspaces-python`, `../agentspaces-typescript`, `../agentspaces-rb`), or where `AGENTSPACES_PYTHON`, `AGENTSPACES_TS`, and `AGENTSPACES_RB` point. Python runs from `/tmp/aspace-venv4` or the checkout's `.venv` (`AGENTSPACES_PYTHON_BIN` names another), which must hold the client's one dependency, `cryptography`. Node 22 or later and Ruby 3.3 or later run the others. A client that cannot run makes the test pass with a note, unless `ASPACE_INTEROP_REQUIRED=1`.

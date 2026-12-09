@@ -19,7 +19,7 @@
 //! Java bytes exactly; the admission window, forgeries, and malformed keys are judged as Java
 //! judges them.
 
-mod common;
+use crate::common;
 
 use agentspaces_wire::cbor::{self, Value};
 use agentspaces_wire::founding::found_group;

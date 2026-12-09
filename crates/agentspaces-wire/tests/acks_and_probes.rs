@@ -24,7 +24,7 @@
 //! - a probe's `root` and `hashes` are read strictly, each refusal named, and the probe bodies of
 //!   annex I.7 read as they were written; `root` is taken over the streams in Java string order.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 

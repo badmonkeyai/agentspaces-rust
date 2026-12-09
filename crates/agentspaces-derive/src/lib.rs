@@ -16,9 +16,11 @@
 //! `#[derive(Entry)]` for AgentSpaces for Rust: binds a type to the schema name the fleet knows
 //! it by, implementing `agentspaces::entry::Entry`.
 //!
-//! Use it through the `agentspaces` crate, which re-exports it, beside serde's derives:
+//! Use it through the `agentspaces` crate, which re-exports it, beside serde's derives (this
+//! crate does not depend on `agentspaces`, so the example compiles in that crate's docs and
+//! tests instead):
 //!
-//! ```
+//! ```ignore
 //! use agentspaces::Entry;
 //! use serde::{Deserialize, Serialize};
 //!

@@ -33,7 +33,7 @@
 //! interop tests: a client that cannot run makes the test pass with a note, unless
 //! `ASPACE_INTEROP_REQUIRED=1`.
 
-mod support;
+use crate::support;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;

@@ -33,8 +33,6 @@
 //! `accept` means the reader takes the carrier; `refuse-undecodable` (and `refuse` for a beacon
 //! document) means it drops it, counts it as undecodable, and strikes nobody.
 
-mod common;
-
 use agentspaces_wire::ads::verify_signed_peer_ad;
 use agentspaces_wire::beacon::{BeaconDocument, verify_document};
 use agentspaces_wire::bodies::decode_body;

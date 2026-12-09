@@ -16,7 +16,7 @@
 //! The tree exchange of the content swarm between Rust members: a listening hub and dial-only
 //! members, so a tree moves from one dial-only member to another through the hub's relay.
 
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 use std::time::Duration;

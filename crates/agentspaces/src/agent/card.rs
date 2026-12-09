@@ -544,7 +544,7 @@ mod tests {
         ];
         let card = spec.build(&peer, &agent, now).expect("card");
         assert_eq!(
-            card.keys().last().and_then(Value::as_str),
+            card.keys().next_back().and_then(Value::as_str),
             Some("threads")
         );
         let stored = Value::Map(ads::stored_ad(ads::AD_TYPE_AGENT_CARD, &card, &peer));

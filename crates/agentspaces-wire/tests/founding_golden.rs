@@ -18,7 +18,7 @@
 //! the four receiver checks accept the genuine document and refuse both adversarial ones, and
 //! malformed shapes are refused without panicking.
 
-mod common;
+use crate::common;
 
 use agentspaces_wire::cbor::{self, Map, Value};
 use agentspaces_wire::founding::{

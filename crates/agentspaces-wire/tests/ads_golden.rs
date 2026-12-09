@@ -19,7 +19,7 @@
 //! (origin and formats, the card spill and its parts documents, the AppCard level, the content
 //! store's asset card), plus the receiver checks of `Peer.accept_ad` and `Peer._accept_peer_ad`.
 
-mod common;
+use crate::common;
 
 use agentspaces_wire::ads::{
     ACTION_TAKE, AD_TYPE_AGENT_CARD, AD_TYPE_APP_CARD, AD_TYPE_ASSET_CARD, AD_TYPE_SPACE, AdError,

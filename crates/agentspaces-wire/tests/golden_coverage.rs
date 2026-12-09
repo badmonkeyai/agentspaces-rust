@@ -26,7 +26,7 @@
 //! vector some test names, fails the gate, so covering a skipped vector means deleting its skip.
 //! Run with `--nocapture` to see the coverage figures.
 
-mod common;
+use crate::common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

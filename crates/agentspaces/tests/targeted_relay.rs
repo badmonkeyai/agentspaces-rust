@@ -21,7 +21,7 @@
 //! the dial-only member names it and answers the probe at once. Here a raw member stands in for
 //! the Java prober.
 
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 use std::time::Duration;

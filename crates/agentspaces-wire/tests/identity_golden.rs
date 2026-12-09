@@ -19,7 +19,7 @@
 //! signing-time judgment draw their lines where Java does, and hostile certificates are refused
 //! without panicking.
 
-mod common;
+use crate::common;
 
 use agentspaces_wire::cbor::{self, Map, Value};
 use agentspaces_wire::crypto;

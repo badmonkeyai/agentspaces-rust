@@ -16,7 +16,7 @@
 //! The `tcp` and `tls` bindings over real sockets, and the channel certificate (SPEC §5.5, §5.6):
 //! mutual attestation, refusal of a seed that attests nobody, unattested clients, and `attest`
 //! on hostile bytes. Two ignored tests cross-check against the Java reference
-//! (`cargo test -p agentspaces --test transport_tls -- --ignored`).
+//! (`cargo test -p agentspaces --test integration transport_tls:: -- --ignored`).
 
 use std::sync::Arc;
 use std::time::Duration;

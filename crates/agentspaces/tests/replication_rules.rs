@@ -33,7 +33,7 @@
 //!   kind, refuses a malformed piggyback with its reason, and a differing hash starts a targeted
 //!   round while the rounds have backed off.
 
-mod support;
+use crate::support;
 
 use std::sync::Arc;
 use std::time::Duration;

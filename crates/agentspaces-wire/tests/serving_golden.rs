@@ -18,7 +18,7 @@
 //! a Rust listening peer and a Java member agree on what each lacks, and the digest and delta
 //! shapes built from them.
 
-mod common;
+use crate::common;
 
 use agentspaces_wire::cbor::{self, Map, Value};
 use agentspaces_wire::serving::{

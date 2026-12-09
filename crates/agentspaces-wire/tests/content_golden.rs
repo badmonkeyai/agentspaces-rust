@@ -16,7 +16,7 @@
 //! The content swarm vectors of annex G and annex H (the tree messages), rebuilt from the
 //! inputs of Java's `tools/golden/GoldenVectors.contentVectors`, byte for byte.
 
-mod common;
+use crate::common;
 
 use agentspaces_wire::content::{self, Dropped, Holding, Manifest, Message};
 use agentspaces_wire::pdt::cid;
