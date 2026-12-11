@@ -170,9 +170,21 @@ impl Actor {
         if self.pulled_ads {
             streams.push(STREAM_ADS.to_owned());
         }
+        // SPEC §7.5a: a warranted member pulls `warrants` before any other space of the group.
+        let first = self
+            .warrants
+            .is_some()
+            .then_some(agentspaces_wire::warrants::SPACE);
         streams.extend(
-            self.pulled_spaces
-                .iter()
+            first
+                .into_iter()
+                .filter(|space| self.pulled_spaces.contains(*space))
+                .chain(
+                    self.pulled_spaces
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|space| Some(*space) != first),
+                )
                 .map(|space| format!("{STREAM_SPACE_PREFIX}{space}")),
         );
         streams
@@ -191,11 +203,14 @@ impl Actor {
     /// its advertisement to its seed alone, unforwarded, so without this pull a member that
     /// joined after it never held it (the mixed idle run of 2026-11-23).
     pub(super) fn link_ready_pulls(&mut self) {
-        let mut digests: Vec<(String, Vec<u8>)> = self
-            .pulled_streams()
-            .into_iter()
-            .map(|stream| (stream, Vec::new()))
-            .collect();
+        // SPEC §7.5a (D29): a gated stream is pulled only as the seed serves it, and a drop box's
+        // collector pulls with the acknowledgements of the seed's own entries.
+        let mut digests: Vec<(String, Vec<u8>)> = Vec::new();
+        for stream in self.pulled_streams() {
+            if let Some(digest) = self.seed_digest(&stream, Vec::new()) {
+                digests.push((stream, digest));
+            }
+        }
         if !self.hub.listening {
             digests.push((serving::STREAM_VIEW.to_owned(), Vec::new()));
         }
@@ -246,15 +261,25 @@ impl Actor {
 
     /// One round toward the seed ([module docs](self#one-round)).
     fn dial_round(&mut self) {
-        let digests: Vec<(String, Vec<u8>)> = self
-            .pulled_streams()
-            .into_iter()
-            .filter_map(|stream| {
-                let digest = self.stream_digest(&stream)?;
-                Some((stream, digest))
-            })
-            .collect();
+        let mut digests: Vec<(String, Vec<u8>)> = Vec::new();
+        for stream in self.pulled_streams() {
+            let Some(digest) = self.stream_digest(&stream) else {
+                continue;
+            };
+            // SPEC §7.5a (D29): a gated stream is offered only as the seed serves it.
+            if let Some(digest) = self.seed_digest(&stream, digest) {
+                digests.push((stream, digest));
+            }
+        }
         self.send_packed(digests);
+    }
+
+    /// A round toward the seed at once, outside the period (a member newly served when the
+    /// warrants moved, SPEC §7.5a); the period is left as it is.
+    pub(super) fn dial_round_now(&mut self) {
+        if self.dial_rounds_apply() {
+            self.dial_round();
+        }
     }
 
     /// Sends `digests` to the seed packed into the fewest `DIGEST`s ([`pack_digests`]), each

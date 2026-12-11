@@ -273,6 +273,51 @@ pub struct PeerConfig {
     /// paced by its [`LocatePolicy`](crate::bootstrap::LocatePolicy). `None` (the default) keeps
     /// the seeds alone.
     pub bootstrap: Option<crate::bootstrap::Bootstrap>,
+    /// The warrants of a warranted group (SPEC §7.5a): `Some` makes this peer a member that
+    /// advertises `wire.authz=1`, carries its grants under `aspace:roles`, refuses locally what
+    /// the role book refuses, and judges every inbound entry of the group's spaces by the
+    /// warrants ([`WarrantsConfig`]). Only a group with a signed founding can be warranted
+    /// ([`GroupSpec::FoundingDocument`] or [`GroupSpec::Join`]); a founding text is refused at
+    /// start. `None` (the default) is a legacy group, whose wire is unchanged.
+    pub warrants: Option<WarrantsConfig>,
+}
+
+/// What a member of a warranted group starts with (SPEC §7.5a; Java `GrantSource` and the
+/// starter's `agentspaces.groups[].authz`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WarrantsConfig {
+    /// Grants handed to this peer before it joined (its launcher's, an invite's): carried in its
+    /// `aspace:roles` hint until every member reads them in the `warrants` space, and counted
+    /// by its own judge as a member's hinted grants are.
+    pub grants: Vec<agentspaces_wire::warrants::RoleGrant>,
+    /// Further resource-hint keys whose values are delegated credentials that prove a
+    /// `delegation:<hash>` subject (D25); `aspace:join` is always read.
+    pub credential_hints: Vec<String>,
+}
+
+impl WarrantsConfig {
+    /// A warranted group's settings with no grants and no further credential hints.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// These settings with the grants of an `aspace:roles` hint value (the text form a launcher
+    /// renders, Java `GrantSource.configured`), read strictly.
+    pub fn with_grant_hint(mut self, hint: &str) -> Result<Self, PeerError> {
+        let grants = agentspaces_wire::warrants::read_hint(hint.trim()).map_err(|error| {
+            PeerError::InvalidArgument(format!("the configured grant does not read: {error}"))
+        })?;
+        self.grants.extend(grants);
+        Ok(self)
+    }
+
+    /// These settings with one more hint key whose value is a delegated credential.
+    #[must_use]
+    pub fn with_credential_hint(mut self, key: &str) -> Self {
+        self.credential_hints.push(key.to_owned());
+        self
+    }
 }
 
 impl PeerConfig {
@@ -303,6 +348,7 @@ impl PeerConfig {
             horizon: true,
             horizon_engage_rounds: agentspaces_wire::horizon::DEFAULT_ENGAGE_ROUNDS,
             bootstrap: None,
+            warrants: None,
         }
     }
 
@@ -393,6 +439,20 @@ pub enum PeerError {
         entry_id: String,
         /// The fold's reason.
         refusal: agentspaces_wire::fold::Refusal,
+    },
+    /// The warrants of this warranted group refuse the act (SPEC §7.5a, AZ-E-01): nothing was
+    /// signed or sent. `explain` names the permission needed, who holds it, the space's posture,
+    /// the agent's roles, the book, and the reason.
+    #[error("agent {agent} is not admitted to {operation} on space '{space}': {explain}")]
+    NotAdmitted {
+        /// The acting agent.
+        agent: String,
+        /// `write`, `take`, `complete` or `renew`.
+        operation: String,
+        /// The space.
+        space: String,
+        /// Why, as Java's `WarrantsIndex.explain` words it.
+        explain: String,
     },
     /// A record or state could not be signed.
     #[error(transparent)]
@@ -613,10 +673,19 @@ pub struct PeerCounters {
     /// The period of a dial-only peer's next round, milliseconds (a gauge): the base period
     /// after activity, doubled per idle round up to 32 times it.
     pub dial_round_period_millis: u64,
+    /// Inbound states and claims a warranted group's warrants refused (SPEC §7.5a), each
+    /// acknowledged until the warrants move, forgeries excepted.
+    pub warrants_refused: u64,
+    /// Books and grants written into `warrants` that do not verify, name another group, or were
+    /// written by a peer other than their signer: dropped unacknowledged.
+    pub warrants_forged: u64,
     /// What the listening role counted (all zero on a dial-only peer).
     pub listen: ListenCounters,
     /// What the trie audit of SPEC annex I.6 counted.
     pub audit: AuditCounters,
+    /// What read secrecy for `closed` spaces counted (SPEC §7.5a, D29); all zero in a legacy
+    /// group.
+    pub secrecy: SecrecyCounters,
 }
 
 /// Where one space stands on the collection rule of SPEC §7.3 ([`Peer::space_horizon`]).
@@ -639,6 +708,27 @@ pub struct HorizonStatus {
     pub max_lease_millis: i64,
     /// The lines the space acknowledges in its digest now (at most 8192).
     pub acknowledged_lines: usize,
+}
+
+/// What read secrecy counted ([`PeerCounters::secrecy`], SPEC §7.5a *Read secrecy*, D29), named as Java's
+/// `GossipBus` and `ReplicatedSpace` name them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SecrecyCounters {
+    /// Requests and frames a member sent for a `closed` space's stream not served to it, by
+    /// kind, every kind of [`WITHHELD_KINDS`](agentspaces_wire::warrants::WITHHELD_KINDS) named (Java `withheld()`): no honest member sends
+    /// them, so each is a stale view or a member trying a way in.
+    pub withheld: BTreeMap<String, u64>,
+    /// The same, by stream (Java `withheldByStream()`).
+    pub withheld_by_stream: BTreeMap<String, u64>,
+    /// Rumors left out because the stream is not pushed to the member (Java `pushesSkipped()`).
+    pub pushes_skipped: u64,
+    /// Frames of a gated stream no relay with read could carry to a reader, by stream (Java
+    /// `unroutableByStream()`), for the platform to raise as a finding.
+    pub unroutable_by_stream: BTreeMap<String, u64>,
+    /// Answers this peer gave a reader as a drop box, each carrying only its own entries (Java
+    /// `dropBoxAnswers()`).
+    pub drop_box_answers: u64,
 }
 
 /// What the trie audit of SPEC annex I.6 counted ([`PeerCounters::audit`]); the counters only

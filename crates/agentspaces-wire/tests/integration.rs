@@ -51,4 +51,6 @@ mod session_golden;
 mod social_golden;
 mod trie_properties;
 mod vote_golden;
+mod warrants_golden;
+mod warrants_index;
 mod wire_encoding;

@@ -195,6 +195,11 @@ pub enum Refusal {
     /// stand in a digest line (SPEC annex I.6, *Entry ids in the set*). The fold itself never
     /// answers this; a replica that audits judges it before folding.
     ControlId,
+    /// Space admission (SPEC §7.5) refused the transition's actor: in a warranted group, the
+    /// warrants of §7.5a (a posture, a missing permission or stamp, a signer without standing,
+    /// or no counted role book yet). The fold itself never answers this; a replica of a
+    /// warranted group judges it after the state or claim verified and before it folds.
+    Unadmitted,
 }
 
 impl Refusal {
@@ -220,6 +225,7 @@ impl Refusal {
             Refusal::StampLogical => "stamp-logical",
             Refusal::StampFarFuture => "stamp-far-future",
             Refusal::ControlId => "control-id",
+            Refusal::Unadmitted => "unadmitted",
         }
     }
 }
@@ -823,6 +829,13 @@ pub struct SpaceStore {
     audit_dirty: HashSet<String>,
     /// More changed than [`AUDIT_DIRTY_MAX`] entries: a mirror derives every slot again.
     audit_dirty_all: bool,
+    /// Read secrecy (SPEC §7.5a, D29i): per entry, the join of the states its writer signed
+    /// (every state that is not completed), the state the writer itself holds. Kept only when
+    /// the caller notes them (a warranted group); forgotten with the entry.
+    writer_states: HashMap<String, Map>,
+    /// Read secrecy (D29b): this replica's own entries a reader acknowledged while it is a drop
+    /// box, with the state hash each was acknowledged at. Forgotten with the entry.
+    drop_acked: HashMap<String, String>,
 }
 
 /// The changed entries a store remembers for its audit mirror at most; past it the mirror
@@ -875,6 +888,8 @@ impl SpaceStore {
             instance: STORE_INSTANCES.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             audit_dirty: HashSet::new(),
             audit_dirty_all: false,
+            writer_states: HashMap::new(),
+            drop_acked: HashMap::new(),
         }
     }
 
@@ -995,6 +1010,62 @@ impl SpaceStore {
             self.touch(entry);
         }
         gone.len()
+    }
+
+    /// Forgets one acknowledged line now, whatever its time: the evidence it was refused on moved
+    /// (a warranted group's book or grants, SPEC §7.5a), so a partner offers it again and it is
+    /// judged afresh. Answers whether the line was held.
+    pub fn unacknowledge(&mut self, line: &str) -> bool {
+        match self.acks.drop_line(line) {
+            Some(entry) => {
+                self.touch(&entry);
+                true
+            }
+            None => false,
+        }
+    }
+
+    // --------------------------------------------------------------- read secrecy (D29)
+
+    /// D29i: notes a state of an entry this store merged (or already held): unless it is
+    /// completed, it is signed by the record's issuer (SPEC §11a.4), so the join of these is the
+    /// state the writer itself wrote, whatever a reader later did to the entry (Java
+    /// `ReplicatedSpace.writerStates`). The caller notes only states it folded, and only in a
+    /// warranted group.
+    pub fn note_writer_state(&mut self, entry_id: &str, dto: &Map) {
+        if dto.get("completed").and_then(Value::as_bool) == Some(true) {
+            return;
+        }
+        let joined = match self.writer_states.get(entry_id) {
+            Some(held) => join(held, dto),
+            None => join(dto, dto),
+        };
+        self.writer_states.insert(entry_id.to_owned(), joined);
+    }
+
+    /// D29i: the state an entry's writer wrote, as noted ([`SpaceStore::note_writer_state`]).
+    pub fn writer_state(&self, entry_id: &str) -> Option<&Map> {
+        self.writer_states.get(entry_id)
+    }
+
+    /// D29b: the state hash at which a reader acknowledged one of this replica's own entries,
+    /// while it is a drop box.
+    pub fn drop_acked(&self, entry_id: &str) -> Option<&str> {
+        self.drop_acked.get(entry_id).map(String::as_str)
+    }
+
+    /// D29b: notes that a reader acknowledged one of this replica's own entries at `state_hash`;
+    /// whether that moved what was held.
+    pub fn note_drop_acked(&mut self, entry_id: &str, state_hash: &str) -> bool {
+        if self.states.get(entry_id).is_none() {
+            return false;
+        }
+        let moved = self.drop_acked.get(entry_id).map(String::as_str) != Some(state_hash);
+        if moved {
+            self.drop_acked
+                .insert(entry_id.to_owned(), state_hash.to_owned());
+        }
+        moved
     }
 
     /// Every acknowledged line (without its `a:` prefix), in no particular order.
@@ -1176,6 +1247,8 @@ impl SpaceStore {
     /// Removes an entry's state and claim (a collected tombstone, a lapsed entry), returning its
     /// joined state. A removed entry folds again as new.
     pub fn remove(&mut self, entry_id: &str) -> Option<Map> {
+        self.writer_states.remove(entry_id);
+        self.drop_acked.remove(entry_id);
         let claim = self.claims.remove(entry_id);
         let state = self.states.remove(entry_id).map(|held| held.joined);
         if claim.is_some() || state.is_some() {
@@ -1382,6 +1455,21 @@ impl SpaceStore {
                     && !claimed
             })
             .collect()
+    }
+
+    /// Whether this replica holds a live entry `issuer` wrote (SPEC §7.5a, D44: an agent always
+    /// reads the entries it issued itself): present, and its lease holds at `now_ms`, claimed or
+    /// not (Java `ReplicatedSpace.issuedAny` over `liveRecords`).
+    pub fn holds_live_of(&self, issuer: &str, now_ms: i64) -> bool {
+        self.states().any(|(_, state)| {
+            state
+                .get("record")
+                .and_then(|record| record.get("issuer"))
+                .and_then(Value::as_str)
+                == Some(issuer)
+                && is_present(state)
+                && lease_holds(state, now_ms)
+        })
     }
 
     /// Counts and answers a refusal for want of room.

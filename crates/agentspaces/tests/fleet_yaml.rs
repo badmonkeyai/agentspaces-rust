@@ -1483,3 +1483,112 @@ fn the_file_ruby_reads_reads_the_same_here() {
     );
     assert!(config.ignored.iter().any(|key| key == "agentspaces.bind"));
 }
+
+#[test]
+fn an_authz_block_makes_a_group_warranted_with_its_grant() {
+    use agentspaces::wire::warrants::{self, Instant, RoleGrant};
+    let scratch = Scratch::new("authz");
+    let id = group_id("warranted-fleet");
+    let signer = Identity::from_seed(&[9; 32]);
+    let start = 1_767_225_600_000;
+    let grant = RoleGrant::new(
+        &id,
+        &warrants::peer_subject(signer.peer_id()),
+        vec!["worker".to_owned()],
+        1,
+        1,
+        &format!("{start}:0:{}", signer.peer_id()),
+        Instant::from_millis(start),
+        Instant::from_millis(start + 86_400_000),
+        signer.peer_id(),
+        signer.public_raw(),
+        None,
+    )
+    .expect("a grant")
+    .signed(&signer);
+    let hint = warrants::hint(std::slice::from_ref(&grant)).expect("a hint");
+    let rendered = scratch.path().join("grant.txt");
+    fs::write(&rendered, format!("{hint}\n")).expect("render the grant");
+    let missing = scratch.path().join("not-rendered-yet.txt");
+    let text = format!(
+        "agentspaces:
+  groups:
+    - name: inline
+      join: aspace://{id}
+      seeds: [ \"tls://127.0.0.1:7500\" ]
+      authz:
+        mode: warrants
+        grant: {hint}
+        credential-hints: [ bma.credential ]
+        default-posture: closed
+    - name: from-file
+      join: aspace://{id}
+      authz: {{ mode: WARRANTS, grant: \"file:{rendered}\" }}
+    - name: from-env
+      join: aspace://{id}
+      authz: {{ mode: warrants, grant: \"env:ASPACE_TEST_GRANT\" }}
+    - name: not-rendered
+      join: aspace://{id}
+      authz: {{ mode: warrants, grant: \"file:{missing}\" }}
+    - name: legacy
+      join: aspace://{id}
+      authz: {{ mode: legacy }}
+    - name: plain
+      join: aspace://{id}
+",
+        rendered = rendered.display(),
+        missing = missing.display()
+    );
+    let lookup = vars(&[("HOME", "/home/ada"), ("ASPACE_TEST_GRANT", &hint)]);
+    let path = scratch.path().join("fleet.yaml");
+    let file = FleetFile::parse(&text, &path, &lookup).expect("reads");
+    let warranted: Vec<(&str, Option<usize>)> = file
+        .groups
+        .iter()
+        .map(|g| (g.name.as_str(), g.warrants.as_ref().map(|w| w.grants.len())))
+        .collect();
+    assert_eq!(
+        warranted,
+        [
+            ("inline", Some(1)),
+            ("from-file", Some(1)),
+            ("from-env", Some(1)),
+            ("not-rendered", Some(0)),
+            ("legacy", None),
+            ("plain", None),
+        ]
+    );
+    let inline = file.groups[0].warrants.as_ref().unwrap();
+    assert_eq!(inline.grants, std::slice::from_ref(&grant));
+    assert_eq!(inline.credential_hints, ["bma.credential".to_owned()]);
+    assert!(
+        file.ignored
+            .contains(&"agentspaces.groups[0].authz.default-posture".to_owned()),
+        "{:?}",
+        file.ignored
+    );
+    // The chosen group's warrants reach the peer's configuration.
+    let config = Config::resolve(&Overrides::default(), &lookup, Some(&file)).expect("resolves");
+    let peer = config
+        .peer_config(Identity::generate().unwrap())
+        .expect("a peer config");
+    assert_eq!(
+        peer.warrants.as_ref().map(|w| w.grants.clone()),
+        Some(vec![grant])
+    );
+    // A mode it does not know, and a grant that does not read, are refused naming the key.
+    let bad_mode = format!(
+        "agentspaces:\n  groups:\n    - name: x\n      join: aspace://{id}\n      authz: {{ mode: shadow }}\n"
+    );
+    assert_mentions(
+        &FleetFile::parse(&bad_mode, &path, &lookup).expect_err("refused"),
+        &["agentspaces.groups[0].authz.mode", "warrants or legacy"],
+    );
+    let bad_grant = format!(
+        "agentspaces:\n  groups:\n    - name: x\n      join: aspace://{id}\n      authz: {{ mode: warrants, grant: not-a-hint }}\n"
+    );
+    assert_mentions(
+        &FleetFile::parse(&bad_grant, &path, &lookup).expect_err("refused"),
+        &["agentspaces.groups[0].authz.grant", "aspace:roles"],
+    );
+}

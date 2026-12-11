@@ -577,6 +577,13 @@ impl Actor {
 
     async fn serve_nodes(&mut self, from: &str, req: i64, cids: &[String]) {
         self.counters.tree_wants_served += 1;
+        // SPEC §7.5a (D29d): a batch naming a root a closed space references is refused whole;
+        // inner nodes fetched by CID are tied to no space and are served as before (D29j).
+        if !self.peer.serves_payloads(from, cids.to_vec()).await {
+            let first = cids.first().cloned().unwrap_or_default();
+            self.reject(from, &first, -1, forms::REASON_POLICY).await;
+            return;
+        }
         let mut found = Vec::new();
         let mut missing = Vec::new();
         let mut bytes = 0usize;
@@ -600,6 +607,11 @@ impl Actor {
 
     async fn serve_tree(&mut self, from: &str, req: i64, root: &str, haves: Vec<String>, budget: i64) {
         self.counters.tree_wants_served += 1;
+        if !self.peer.serves_payload(from, root).await {
+            // SPEC §7.5a (D29d): a tree root a closed space references goes only to its readers
+            self.reject(from, root, -1, forms::REASON_POLICY).await;
+            return;
+        }
         if !self.nodes.has(root) {
             self.reject(from, root, -1, forms::REASON_NOT_HELD).await;
             return;

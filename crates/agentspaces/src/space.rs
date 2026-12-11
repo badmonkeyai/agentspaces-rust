@@ -374,6 +374,13 @@ impl Space {
         self.agent.as_deref().cloned()
     }
 
+    /// The AgentID this handle acts and reads as, when it acts as an agent.
+    fn agent_id(&self) -> Option<String> {
+        self.agent
+            .as_deref()
+            .map(|agent| agent.agent_id().to_owned())
+    }
+
     /// Opens and pulls the space once, on this handle's first verb.
     async fn open(&self) -> Result<(), SpaceError> {
         if !self.opened.load(Ordering::Acquire) {
@@ -469,7 +476,7 @@ impl Space {
         limit: usize,
     ) -> Result<Vec<EntryView>, SpaceError> {
         self.open().await?;
-        self.find_decoded(template, limit, &mut Some).await
+        self.find_decoded(template, limit, false, &mut Some).await
     }
 
     /// How many available entries of `template`'s schema (and tags) [`Space::read_all`] passes
@@ -483,7 +490,9 @@ impl Space {
     /// [`PeerError::Closed`] once the peer is closed.
     pub async fn pending_payloads(&self, template: &Template) -> Result<usize, SpaceError> {
         self.open().await?;
-        self.peer.space_pending(&self.name, template.clone()).await
+        self.peer
+            .space_pending(&self.name, template.clone(), self.agent_id())
+            .await
     }
 
     /// The available entries matching `template` that `decode` accepts, at most `limit`, in the
@@ -491,10 +500,15 @@ impl Space {
     /// `Some` (the typed verbs pass over entries that do not decode as their type). One find
     /// when every match is accepted; when some are not, the find looks further along, twice as
     /// far each time, until `limit` are accepted or the matches run out.
+    ///
+    /// The entries are read as this handle's agent (SPEC §7.5a, D29h): on a `closed` space a read
+    /// by an agent that may read no entry fails at once, naming what it needs, and the entries it
+    /// may not read are left out; a take's (`take`) candidates leave them out too.
     async fn find_decoded<D>(
         &self,
         template: &Template,
         limit: usize,
+        take: bool,
         decode: &mut impl FnMut(EntryView) -> Option<D>,
     ) -> Result<Vec<D>, SpaceError> {
         if limit == 0 {
@@ -504,7 +518,7 @@ impl Space {
         loop {
             let views = self
                 .peer
-                .space_find(&self.name, template.clone(), wanted)
+                .space_find(&self.name, template.clone(), wanted, self.agent_id(), take)
                 .await?;
             let exhausted = views.len() < wanted || wanted == usize::MAX;
             let found: Vec<D> = views
@@ -550,7 +564,7 @@ impl Space {
         let mut folds = self.peer.folds();
         loop {
             folds.borrow_and_update();
-            let found = self.find_decoded(template, 1, &mut decode).await?;
+            let found = self.find_decoded(template, 1, false, &mut decode).await?;
             if let Some(value) = found.into_iter().next() {
                 return Ok(Some(value));
             }
@@ -581,7 +595,9 @@ impl Space {
     /// is not held here (or its payload block is still on its way).
     pub async fn get(&self, entry_id: &EntryId) -> Result<Option<EntryView>, SpaceError> {
         self.open().await?;
-        self.peer.space_entry(&self.name, entry_id.as_str()).await
+        self.peer
+            .space_entry(&self.name, entry_id.as_str(), self.agent_id())
+            .await
     }
 
     // ------------------------------------------------------------------------- takes
@@ -654,7 +670,7 @@ impl Space {
             self.peer.space_pull_paced(&self.name, self.settle).await?;
             folds.borrow_and_update();
             let candidates = self
-                .find_decoded(template, CANDIDATES_PER_PASS, &mut |view| {
+                .find_decoded(template, CANDIDATES_PER_PASS, true, &mut |view| {
                     decode(&view).map(|value| (view, value))
                 })
                 .await?;
@@ -802,7 +818,7 @@ impl Space {
         let queue = WatchQueue::new(self.watch_capacity, i64::MAX);
         let events = SpaceEvents::new(Arc::clone(&queue));
         self.peer
-            .space_watch(&self.name, template.clone(), queue)
+            .space_watch(&self.name, template.clone(), queue, self.agent_id())
             .await?;
         self.opened.store(true, Ordering::Release);
         Ok(events)
@@ -853,7 +869,12 @@ impl Space {
         let queue = WatchQueue::new(self.watch_capacity, expires_at);
         let events = SpaceEvents::new(Arc::clone(&queue));
         self.peer
-            .space_watch(&self.name, template.clone(), Arc::clone(&queue))
+            .space_watch(
+                &self.name,
+                template.clone(),
+                Arc::clone(&queue),
+                self.agent_id(),
+            )
             .await?;
         self.opened.store(true, Ordering::Release);
         Ok((events, queue, clock))

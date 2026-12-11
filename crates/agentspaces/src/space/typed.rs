@@ -258,7 +258,8 @@ impl Space {
     ) -> Result<Vec<TypedView<T>>, SpaceError> {
         expect_schema::<T>(template)?;
         self.open().await?;
-        self.find_decoded(template, limit, &mut typed::<T>).await
+        self.find_decoded(template, limit, false, &mut typed::<T>)
+            .await
     }
 
     /// The first available entry matching `template` that decodes as `T`, waiting up to

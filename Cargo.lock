@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agentspaces"
-version = "0.5.0"
+version = "0.8.0"
 dependencies = [
  "agentspaces-derive",
  "agentspaces-wire",
@@ -30,7 +30,7 @@ dependencies = [
 
 [[package]]
 name = "agentspaces-bootstrap"
-version = "0.5.0"
+version = "0.8.0"
 dependencies = [
  "agentspaces",
  "base64 0.23.1",
@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "agentspaces-derive"
-version = "0.5.0"
+version = "0.8.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "agentspaces-mcp"
-version = "0.5.0"
+version = "0.8.0"
 dependencies = [
  "agentspaces",
  "axum",
@@ -78,7 +78,7 @@ dependencies = [
 
 [[package]]
 name = "agentspaces-pdt"
-version = "0.5.0"
+version = "0.8.0"
 dependencies = [
  "agentspaces",
  "serde_json",
@@ -88,7 +88,7 @@ dependencies = [
 
 [[package]]
 name = "agentspaces-wire"
-version = "0.5.0"
+version = "0.8.0"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.3",
@@ -265,7 +265,7 @@ dependencies = [
 
 [[package]]
 name = "aspace"
-version = "0.5.0"
+version = "0.8.0"
 dependencies = [
  "agentspaces",
  "agentspaces-bootstrap",
@@ -905,7 +905,7 @@ dependencies = [
 
 [[package]]
 name = "desk-peer"
-version = "0.5.0"
+version = "0.8.0"
 dependencies = [
  "agentspaces",
  "serde",
@@ -1953,7 +1953,7 @@ dependencies = [
 
 [[package]]
 name = "model-wire-peer"
-version = "0.5.0"
+version = "0.8.0"
 dependencies = [
  "agentspaces",
  "serde_json",
@@ -2761,7 +2761,7 @@ checksum = "323c417e1d9665a65b263ec744ba09030cfb277e9daa0b018a4ab62e57bc8189"
 
 [[package]]
 name = "rust-fleet"
-version = "0.5.0"
+version = "0.8.0"
 dependencies = [
  "agentspaces",
  "serde",
@@ -3202,7 +3202,7 @@ dependencies = [
 
 [[package]]
 name = "spacewalk"
-version = "0.5.0"
+version = "0.8.0"
 dependencies = [
  "agentspaces",
  "agentspaces-bootstrap",

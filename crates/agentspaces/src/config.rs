@@ -999,6 +999,12 @@ pub struct FleetGroup {
     pub membership: Option<String>,
     /// The group's `bootstrap:` block, over the file's own.
     pub bootstrap: crate::bootstrap::BootstrapSettings,
+    /// The group's `authz:` block when its `mode` is `warrants` (SPEC §7.5a, the Java starter's
+    /// `agentspaces.groups[].authz`): `grant` (an `aspace:roles` value, `file:<path>`, or
+    /// `env:<NAME>`) and `credential-hints`. `None` for a legacy group (no block, or `mode:
+    /// legacy`). The founder's `default-posture` and `delegation-keys` are listed as ignored:
+    /// this peer writes no role book at start.
+    pub warrants: Option<crate::peer::WarrantsConfig>,
 }
 
 /// The `agentspaces:` subtree of a fleet file, read and checked ([`FleetFile::read`]).
@@ -1078,6 +1084,9 @@ pub struct Config {
     /// sets any: the peer dials its seeds alone. The `agentspaces-bootstrap` crate assembles the
     /// chain ([`PeerConfig::bootstrap`](crate::peer::PeerConfig::bootstrap)).
     pub bootstrap: Option<crate::bootstrap::BootstrapSettings>,
+    /// The warrants of the chosen group ([`FleetGroup::warrants`]); [`Config::peer_config`]
+    /// carries them as [`PeerConfig::warrants`](crate::peer::PeerConfig::warrants).
+    pub warrants: Option<crate::peer::WarrantsConfig>,
 }
 
 impl Config {
@@ -1632,6 +1641,7 @@ impl Config {
             membership,
             anti_entropy_period,
             bootstrap,
+            warrants: chosen.and_then(|group| group.warrants.clone()),
         })
     }
 
@@ -1698,6 +1708,7 @@ impl Config {
             config.resource_hints.insert(social::HINT_KEY, credential);
         }
         config.listen.anti_entropy_period = self.anti_entropy_period;
+        config.warrants.clone_from(&self.warrants);
         if let Some(hints) = hints {
             config.resource_hints.extend(hints);
         }
@@ -1920,6 +1931,7 @@ impl FleetGroup {
         let mut spaces = Vec::new();
         let mut join_timeout = None;
         let mut membership = None;
+        let mut warrants = None;
         let mut bootstrap = crate::bootstrap::BootstrapSettings::default();
         for (normal, key, value) in &fields.entries {
             let field = at.child(key);
@@ -1968,6 +1980,7 @@ impl FleetGroup {
                         }
                     })?;
                 }
+                "authz" => warrants = authz_of(value, &field, lookup, &mut ignored)?,
                 // Judged only by a listening configuration, so a value a visitor cannot use
                 // never stops it.
                 "membership" => {
@@ -2024,6 +2037,7 @@ impl FleetGroup {
         };
         let mut group = FleetGroup::named(&name, at, parts, lookup)?;
         group.bootstrap = bootstrap;
+        group.warrants = warrants;
         Ok((group, ignored))
     }
 
@@ -2079,8 +2093,82 @@ impl FleetGroup {
             join_timeout,
             membership,
             bootstrap: crate::bootstrap::BootstrapSettings::default(),
+            warrants: None,
         })
     }
+}
+
+/// A group's `authz:` block (the Java starter's `agentspaces.groups[].authz`): `mode: warrants`
+/// makes the group warranted, with the grants of `grant` (the `aspace:roles` text,
+/// `file:<path>` for a file holding it, or `env:<NAME>` for a variable holding it; a file not
+/// rendered yet is no grant, as Java's `GrantSource.configured` reads it) and the further
+/// `credential-hints`. `mode: legacy`, or no mode, is a legacy group.
+fn authz_of(
+    value: &Json,
+    at: &At<'_>,
+    lookup: &impl Fn(&str) -> Option<String>,
+    ignored: &mut Vec<String>,
+) -> Result<Option<crate::peer::WarrantsConfig>, ConfigError> {
+    let Some(object) = value.as_object() else {
+        if value.is_null() {
+            return Ok(None);
+        }
+        return Err(at.refuse(
+            value,
+            "is not a mapping; write mode: warrants, and grant if any",
+        ));
+    };
+    let fields = Fields::of(object, at)?;
+    let mut mode = None;
+    let mut grant: Option<(String, At<'_>)> = None;
+    let mut credential_hints = Vec::new();
+    for (normal, key, item) in &fields.entries {
+        let field = at.child(key);
+        match normal.as_str() {
+            "mode" => mode = text_of(item, &field)?.map(|text| (text, field.clone())),
+            "grant" => grant = text_of(item, &field)?.map(|text| (text, field.clone())),
+            "credentialhints" => credential_hints = names_of(item, &field)?,
+            _ => ignored.push(field.key.clone()),
+        }
+    }
+    match &mode {
+        None => return Ok(None),
+        Some((text, _)) if text.trim().is_empty() || text.trim().eq_ignore_ascii_case("legacy") => {
+            return Ok(None);
+        }
+        Some((text, _)) if text.trim().eq_ignore_ascii_case("warrants") => {}
+        Some((text, field)) => {
+            return Err(field.refuse_text(text, "is not an authz mode; write warrants or legacy"));
+        }
+    }
+    let mut config = crate::peer::WarrantsConfig::new();
+    config.credential_hints = credential_hints;
+    if let Some((text, field)) = grant {
+        let trimmed = text.trim();
+        let hint = if let Some(path) = trimmed.strip_prefix("file:") {
+            match std::fs::read_to_string(path.trim()) {
+                Ok(contents) => contents.trim().to_owned(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(error) => {
+                    return Err(field.refuse_text(trimmed, &format!("cannot be read: {error}")));
+                }
+            }
+        } else if let Some(name) = trimmed.strip_prefix("env:") {
+            lookup(name.trim()).unwrap_or_default().trim().to_owned()
+        } else {
+            trimmed.to_owned()
+        };
+        if !hint.is_empty() {
+            let grants = agentspaces_wire::warrants::read_hint(&hint).map_err(|error| {
+                field.refuse_text(
+                    trimmed,
+                    &format!("is not an aspace:roles grant hint ({error}); write the value a launcher renders, file:<path>, or env:<NAME>"),
+                )
+            })?;
+            config.grants = grants;
+        }
+    }
+    Ok(Some(config))
 }
 
 /// What a group's keys say, checked one by one, before they are put together.

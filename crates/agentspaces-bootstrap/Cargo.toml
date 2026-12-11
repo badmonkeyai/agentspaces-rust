@@ -29,21 +29,21 @@ keywords = ["agents", "p2p", "bootstrap", "dns-sd", "beacon"]
 categories = ["network-programming", "asynchronous"]
 
 [dependencies]
-agentspaces = { version = "0.5.0", path = "../agentspaces" }
+agentspaces = { version = "0.8.0", path = "../agentspaces" }
 base64 = "0.23.1"
 hickory-resolver = { version = "0.26", default-features = false, features = ["tokio", "system-config"] }
 socket2 = { version = "0.6", features = ["all"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
-serde_json = { version = "1.0.154", features = ["preserve_order"] }
+serde_json = { workspace = true }
 thiserror = "2"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "fs"] }
+tokio = { workspace = true }
 tracing = "0.1.44"
 
 [lints]
 workspace = true
 
 [dev-dependencies]
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "test-util", "io-util"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 [[test]]
 name = "integration"

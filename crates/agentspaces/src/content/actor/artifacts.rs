@@ -205,6 +205,11 @@ impl Actor {
             self.reject(from, root, index, forms::REASON_UNKNOWN_ROOT).await;
             return;
         };
+        if !self.peer.serves_payload(from, root).await {
+            // SPEC §7.5a (D29d): a blob a closed space references goes only to that space's readers
+            self.reject(from, root, index, forms::REASON_POLICY).await;
+            return;
+        }
         if index < 0 || index >= m.pieces || offset + length > piece_length(&m, index) {
             self.counters.piece_messages_dropped += 1;
             return;
@@ -234,6 +239,9 @@ impl Actor {
     }
 
     pub(super) async fn serve_manifest(&mut self, from: &str, root: &str) {
+        if !self.peer.serves_payload(from, root).await {
+            return; // SPEC §7.5a (D29d): nor its manifest
+        }
         match self.shared.manifest(root) {
             Some(m) => {
                 let message = Message::Manifest { root: root.to_string(), record: m.encode() };

@@ -91,6 +91,23 @@ impl Actor {
             bump(&mut self.hub.counters.probe_hashes_paced);
             return bodies::ack_body(nonce);
         }
+        if self.gated() {
+            // SPEC §7.5a (D29): a probe's hash of a stream not served FULL to the prober, which no
+            // honest member sends, is left out of the comparison and counted.
+            let named: Vec<String> = probe
+                .hashes
+                .iter()
+                .flatten()
+                .map(|(s, _)| s.clone())
+                .collect();
+            for stream in named {
+                if self.holds_stream(&stream)
+                    && self.serving_to(&stream, sender) != agentspaces_wire::warrants::Serving::Full
+                {
+                    self.withhold("probe", sender, &stream);
+                }
+            }
+        }
         let own = self.stream_hashes_for(sender);
         self.compare_probe(sender, &probe, &own);
         let bound = self.hub.settings.probe_streams;

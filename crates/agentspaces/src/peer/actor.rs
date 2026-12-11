@@ -31,9 +31,11 @@ mod probes;
 mod redial;
 pub(super) use redial::DialCounts;
 mod rounds;
+mod secrecy;
 mod seed_watch;
 mod serve;
 mod space_ops;
+mod warrants;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
@@ -366,6 +368,8 @@ pub(super) struct Start {
     /// Counts the wakes the loop saw (wall-clock steps and late wakes), so a held take re-checks
     /// its hold at once ([`crate::agent::TakeContext::keepalive`]).
     pub wakes: watch::Sender<u64>,
+    /// A warranted group's settings ([`crate::peer::PeerConfig::warrants`]).
+    pub warrants: Option<crate::peer::WarrantsConfig>,
 }
 
 /// What a link's reader and pump and the redial task tell the actor.
@@ -628,6 +632,10 @@ pub(super) struct Actor {
     /// Until when a dial-only peer re-probes its view after a wake ([`Actor::reprobe_view`]):
     /// the wall time when it went quiet, and the monotonic end of the wait.
     view_reprobe: Option<(i64, Instant)>,
+    /// A warranted group's warrants ([`warrants`]); `None` in a legacy group.
+    warrants: Option<warrants::WarrantsState>,
+    /// Read secrecy's counters and bindings ([`secrecy`]); idle in a legacy group.
+    secrecy: secrecy::Secrecy,
 }
 
 /// Starts an actor, on `dialed` (a channel dialed to a seed) when there is one, and returns its
@@ -643,6 +651,11 @@ pub(super) fn spawn(
     let listeners = std::mem::take(&mut start.listeners);
     let replicate = std::mem::take(&mut start.replicate);
     let mut actor = Actor::new(start, inbound_tx.clone(), &listeners);
+    if actor.warrants.is_some() {
+        // SPEC §7.5a: a member attaches `warrants` before any other space of the group.
+        let _ = actor.pull_space(agentspaces_wire::warrants::SPACE);
+        actor.warrants_bind();
+    }
     for bound in listeners {
         actor
             .hub
@@ -676,16 +689,26 @@ pub(super) fn spawn(
 }
 
 impl Actor {
-    fn new(start: Start, inbound_tx: mpsc::Sender<Inbound>, listeners: &[BoundListener]) -> Self {
+    fn new(
+        mut start: Start,
+        inbound_tx: mpsc::Sender<Inbound>,
+        listeners: &[BoundListener],
+    ) -> Self {
         let peer_id = start.identity.peer_id().to_owned();
         let hub = Hub::new(&start.settings.listen, listeners);
-        let resource_hints = with_horizon_level(
+        let mut resource_hints = with_horizon_level(
             with_audit_level(
                 with_app_card_level(start.resource_hints),
                 start.settings.audit,
             ),
             start.settings.horizon,
         );
+        if let Some(config) = start.warrants.as_mut() {
+            // Java `GroupWarrants.prepare`: only the grants of this group that verify are carried.
+            let group = &start.group;
+            config.grants.retain(|g| &g.group == group && g.verifies());
+            with_warrants_hints(&mut resource_hints, config);
+        }
         // Each rule is a promise the card makes: a peer audits and applies the per-entry horizon
         // only while its card says so, so a configured hint of another value turns it off.
         let mut settings = start.settings;
@@ -766,6 +789,8 @@ impl Actor {
             displaced_pull_due: None,
             last_late_wake: None,
             view_reprobe: None,
+            warrants: start.warrants.map(warrants::WarrantsState::new),
+            secrecy: secrecy::Secrecy::default(),
             hub,
             peer_id,
         }
@@ -836,18 +861,23 @@ impl Actor {
     /// implementation's contained participant throw; three in ten minutes read DOWN).
     fn turn(&mut self, wake: Wake) {
         self.beat.start_turn();
-        let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| match wake {
-            Wake::Job(job) => job(self),
-            Wake::Inbound(message) => self.on_inbound(message),
-            Wake::ReLease => self.on_re_lease(),
-            Wake::Want => self.on_want_tick(),
-            Wake::Sweep => self.on_sweep(),
-            Wake::Collect => self.on_collect(),
-            Wake::Housekeeping => self.on_listen_tick(),
-            Wake::DialRound => self.on_dial_round(),
-            Wake::SeedCheck => self.on_seed_check(),
-            Wake::DisplacedPull => self.run_displaced_pulls(),
-            Wake::Nudged => {}
+        let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            match wake {
+                Wake::Job(job) => job(self),
+                Wake::Inbound(message) => self.on_inbound(message),
+                Wake::ReLease => self.on_re_lease(),
+                Wake::Want => self.on_want_tick(),
+                Wake::Sweep => self.on_sweep(),
+                Wake::Collect => self.on_collect(),
+                Wake::Housekeeping => self.on_listen_tick(),
+                Wake::DialRound => self.on_dial_round(),
+                Wake::SeedCheck => self.on_seed_check(),
+                Wake::DisplacedPull => self.run_displaced_pulls(),
+                Wake::Nudged => {}
+            }
+            // SPEC §7.5a (D29): the warrants moved this turn: each member newly served gets its
+            // targeted round now, after the turn's own work.
+            self.after_serving_moved();
         }));
         self.beat.end_turn();
         if outcome.is_err() {
@@ -1534,6 +1564,11 @@ impl Actor {
             return match relay {
                 None => self.send_accepted(id, kind, body, Some(to), budget),
                 Some(relay) => {
+                    // SPEC §7.5a (D29c): a frame of a gated stream crosses only a relay that
+                    // reads it.
+                    if !self.relay_permits(kind, body, &relay, to) {
+                        return Err(PeerError::NotConnected);
+                    }
                     let inner = self.signed_frame(kind, body, Some(to));
                     let outer = bodies::relay_frame_body(to, &inner, None, None);
                     self.send_accepted(id, KIND_RELAY_FRAME, &outer, Some(&relay), budget)?;
@@ -1547,6 +1582,9 @@ impl Actor {
         };
         if self.link.is_none() {
             return Err(PeerError::NotConnected);
+        }
+        if !self.relay_permits(kind, body, &relay, to) {
+            return Err(PeerError::NotConnected); // D29c: no relay with read; counted unroutable
         }
         let inner = self.signed_frame(kind, body, Some(to));
         let outer = bodies::relay_frame_body(to, &inner, None, None);
@@ -1564,6 +1602,9 @@ impl Actor {
             if self.link.is_none() && self.seeds.is_empty() {
                 return; // no seed to hold it for
             }
+        }
+        if self.gated() && !self.pushes_to_seed(&body) {
+            return; // SPEC §7.5a (D29): never pushed to, or through, a seed without read
         }
         if self.link.is_some() && !self.joining {
             self.flush_outbox();
@@ -1602,6 +1643,9 @@ impl Actor {
             let Some(body) = self.outbox.pop_front() else {
                 return;
             };
+            if self.gated() && !self.pushes_to_seed(&body) {
+                continue; // SPEC §7.5a (D29): the seed it would go to does not read it
+            }
             match self.send_with(KIND_RUMOR, &body, None, Budget::Half) {
                 Ok(()) => {}
                 Err(PeerError::FrameTooLarge(_)) => bump(&mut self.counters.outbox_dropped),
@@ -1707,13 +1751,18 @@ impl Actor {
 
     fn send_digest(&mut self, streams: &[&str]) -> Result<(), PeerError> {
         let body = self.pull_body(streams);
+        self.send_pull(&body)
+    }
+
+    /// Sends a pull's DIGEST body to the seed, its continuations counted anew.
+    fn send_pull(&mut self, body: &[u8]) -> Result<(), PeerError> {
         self.reset_continuations();
         if let Some(seed) = self.seed_peer.clone()
             && self.partner_audits(&seed)
         {
             self.note_budgeted_pull(&seed);
         }
-        self.send(KIND_DIGEST, &body, None)
+        self.send(KIND_DIGEST, body, None)
     }
 
     fn send_revocation_digest(&mut self) -> Result<(), PeerError> {
@@ -1728,6 +1777,20 @@ impl Actor {
     /// answers only the streams a digest names).
     fn send_space_digest(&mut self, space: &str) -> Result<(), PeerError> {
         let stream = format!("{STREAM_SPACE_PREFIX}{space}");
+        if self.gated() {
+            // SPEC §7.5a (D29): the space is pulled only as the seed serves it (a drop box's
+            // collector with the acknowledgements of the seed's own entries); the revocation
+            // streams go whatever it says.
+            let mut digests: Vec<(String, Vec<u8>)> = revocation::STREAMS
+                .iter()
+                .map(|stream| ((*stream).to_owned(), Vec::new()))
+                .collect();
+            if let Some(digest) = self.seed_digest(&stream, Vec::new()) {
+                digests.insert(0, (stream, digest));
+            }
+            let body = self.pull_body_of(digests);
+            return self.send_pull(&body);
+        }
         let mut streams = vec![stream.as_str()];
         streams.extend(revocation::STREAMS);
         self.send_digest(&streams)
@@ -1821,7 +1884,12 @@ impl Actor {
         match kind.as_str() {
             KIND_PING => {
                 let nonce = bodies::parse_ping(&body).ok_or(Malformed)?;
-                let ack = self.on_ping(&sender, &body, nonce);
+                let mut ack = self.on_ping(&sender, &body, nonce);
+                if self.gated() && via.is_relayed() {
+                    // SPEC §7.5a (D29c): an acknowledgement that crosses a relay carries no
+                    // stream hash.
+                    ack = bodies::ack_body(nonce);
+                }
                 // Java answers `send(group, from, ACK)`: addressed to the prober, and back through
                 // the relay when the PING came inside a RELAY_FRAME, else the seed takes an ACK it
                 // never asked for and the prober evicts this peer.
@@ -1978,6 +2046,9 @@ impl Actor {
     /// while the link's queue has room within half its bound. An answer skipped for either
     /// reason is counted; the asker asks again.
     fn serve_block(&mut self, requester: &str, cid: &str) {
+        if !self.serves_payload(requester, cid) {
+            return; // SPEC §7.5a (D29d): a block a closed space references goes only to its readers
+        }
         let Some(length) = self.blocks.get(cid).map(Vec::len) else {
             return;
         };
@@ -2105,6 +2176,7 @@ impl Actor {
         }
         self.founding = Some(signed);
         self.joining = false;
+        self.warrants_bind();
         self.next_want = None;
         self.on_link_ready();
         for waiter in self.ready.drain(..) {
@@ -2363,6 +2435,7 @@ impl Actor {
         for peer in revoked {
             self.evict(&peer);
         }
+        self.warrants_on_revocations();
     }
 
     /// A `peers` stream item: the signed advertisement, kept under its issuer when the signature
@@ -2404,7 +2477,13 @@ impl Actor {
         {
             return true;
         }
+        if self.warrants_refuses_member(&issuer, &ad) {
+            return false; // SPEC §7.5a (AZ-J-08): a warranted group holds no member without wire.authz=1
+        }
         self.refresh_member(&issuer, &ad, payload, issued);
+        if self.warrants.is_some() {
+            self.warrants_member_hints(&issuer, &ad);
+        }
         self.members.hold_ad(issuer, ad, now);
         true
     }
@@ -2447,6 +2526,24 @@ impl Actor {
         if self.drops_control_id(&entry_id) {
             return Some(FoldOutcome::Refused(Refusal::ControlId));
         }
+        if self.warrants.is_some() {
+            // SPEC §7.5, §7.5a: an authentic state is judged for its transition's actor before
+            // it folds; one the fold would refuse anyway is left to the fold's own reason.
+            let authentic = {
+                let slot = self.spaces.get(space)?;
+                let ctx = FoldContext::new(now, &self.registry).with_space(&slot.space_id);
+                slot.store.judge(dto, &ctx).is_ok()
+            };
+            if authentic && !self.warrants_admit_state(space, dto) {
+                let outcome = FoldOutcome::Refused(Refusal::Unadmitted);
+                self.emit(PeerEvent::StateFolded {
+                    space: space.to_owned(),
+                    entry_id,
+                    outcome,
+                });
+                return Some(outcome);
+            }
+        }
         let slot = self.spaces.get_mut(space)?;
         let known = slot.store.state(&entry_id).is_some();
         let size = serve::state_size(dto);
@@ -2480,6 +2577,10 @@ impl Actor {
         }
         // A deferred state (SPEC §7.3) merged nothing: no lease to observe, no fold to wake on.
         let merged = matches!(outcome, FoldOutcome::Applied | FoldOutcome::Unchanged);
+        if merged && self.warrants.is_some() {
+            // SPEC §7.5a (D29i): the state its writer wrote, for a drop box's acknowledgements.
+            slot.store.note_writer_state(&entry_id, dto);
+        }
         if merged && let Some(span) = space_ops::state_lease_span(dto) {
             // Authentic and admitted: its lease counts for the collection horizon (Java
             // `observeLease` after the verification).
@@ -2505,6 +2606,16 @@ impl Actor {
         if merged {
             self.bump_folds();
         }
+        if outcome.is_applied() && !known && self.warrants.is_some() {
+            // SPEC §7.5a (D29d): a payload the entry references is served as the space is.
+            if let Some(reference) = record
+                .and_then(|record| record.get("payloadRef"))
+                .and_then(Value::as_str)
+            {
+                let reference = reference.to_owned();
+                self.bind_payload(space, &reference);
+            }
+        }
         if outcome.is_applied() {
             self.dial_rounds.note_activity();
             self.after_state(space, &entry_id, !known);
@@ -2526,6 +2637,13 @@ impl Actor {
         }
         if self.drops_control_id(entry_id) {
             return Some(FoldOutcome::Refused(Refusal::ControlId));
+        }
+        if self.warrants.is_some()
+            && records::verify_claim_signature(&Value::Map(signed.clone()))
+            && !self.warrants_admit_claim(space, entry_id, signed)
+        {
+            // SPEC §7.5a: a claim needs `take` on its entry for its holder.
+            return Some(FoldOutcome::Refused(Refusal::Unadmitted));
         }
         let slot = self.spaces.get_mut(space)?;
         let before = slot.store.claim_proof(entry_id).cloned();
@@ -2618,6 +2736,18 @@ impl Actor {
         self.members.ids()
     }
 
+    /// Runs `read` on this peer's warrants index at the space clock's now, once bound.
+    pub(super) fn with_warrants<R>(
+        &mut self,
+        read: impl FnOnce(&mut agentspaces_wire::warrants::WarrantsIndex, i64) -> R,
+    ) -> Option<R> {
+        let now = self.now();
+        let index = self.warrants.as_mut()?.index_mut()?;
+        let answer = read(index, now);
+        self.warrants_after();
+        Some(answer)
+    }
+
     /// A member's held self-advertisement while it lives and its issuer is not revoked.
     pub(super) fn member_ad(&self, peer: &str) -> Option<Map> {
         if self.registry.peer_revoked(peer) {
@@ -2688,6 +2818,7 @@ impl Actor {
         counters.late_seed_channels = self.dial_counts.late.load(Ordering::Relaxed);
         counters.listen = self.hub.counters.clone();
         counters.audit = self.audit.counters();
+        counters.secrecy = self.secrecy_counters();
         counters.dial_rounds = self.dial_rounds.rounds();
         counters.dial_round_period_millis = self.dial_rounds.period_millis();
         // This peer's own writes refused for room, and what each store refused.
@@ -2741,6 +2872,9 @@ impl Actor {
 
     pub(super) fn pull_space(&mut self, space: &str) -> Result<(), PeerError> {
         self.check_open()?;
+        // AZ-E-04 (SPEC §7.5a): a peer that may neither read nor write a closed space opens no
+        // replica of it.
+        self.check_attach(space)?;
         if self.spaces.slot(space).is_none() {
             return Err(PeerError::InvalidArgument(format!(
                 "cannot open space {space:?}"
@@ -2827,6 +2961,11 @@ impl Actor {
                 )));
             }
         };
+        if self.warrants.is_some() {
+            // SPEC §7.5a (AZ-E-01): refused here, before anything is signed or sent.
+            let actor = self.warrants_actor(agent.as_ref().map(AgentIdentity::agent_id));
+            self.warrants_check_write(&actor, space, type_name, payload, tags)?;
+        }
         let entry_id = uuid_v4()?;
         if agentspaces_wire::trie::has_control(&entry_id) {
             // SPEC annex I.6: an id holding a control character is refused where it is built for
@@ -3295,6 +3434,19 @@ fn fits_a_frame(body: &[u8]) -> Result<(), PeerError> {
         Err(PeerError::FrameTooLarge(size))
     } else {
         Ok(())
+    }
+}
+
+/// The hints a member of a warranted group starts with (SPEC §7.5a): `wire.authz=1`, and the
+/// grants it was handed before it joined under `aspace:roles`, newest first, as many as fit.
+fn with_warrants_hints(hints: &mut Map, config: &crate::peer::WarrantsConfig) {
+    use agentspaces_wire::warrants;
+    hints.insert(warrants::AUTHZ_HINT, warrants::AUTHZ_HINT_VALUE);
+    let mut grants = config.grants.clone();
+    grants.sort_by(|a, b| warrants::RoleGrant::newest_order(b, a));
+    let carried = warrants::fit_hint(&grants);
+    if let Ok(value) = warrants::hint(&carried) {
+        hints.insert(warrants::ROLES_HINT, value);
     }
 }
 
@@ -3945,6 +4097,7 @@ mod tests {
             replicate: Vec::new(),
             dial_counts: Arc::default(),
             wakes: watch::channel(0).0,
+            warrants: None,
         };
         (
             Actor::new(start, inbound_tx, &[]),

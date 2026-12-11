@@ -110,6 +110,7 @@ use agentspaces_wire::records::{self, PayloadSource};
 use agentspaces_wire::revocation;
 use agentspaces_wire::serving;
 use agentspaces_wire::social::{self, JoinVerdict};
+use agentspaces_wire::warrants::Serving;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -1202,6 +1203,11 @@ impl Actor {
             tracing::debug!(peer = %self.peer_id, newcomer = %issuer, "agentspaces: the membership policy refused a newcomer");
             return refused(self, |c| &mut c.refused.policy);
         };
+        if self.warrants_refuses_member(&issuer, &ad) {
+            // SPEC §7.5a (AZ-J-08): a warranted group admits no candidate without wire.authz=1.
+            tracing::debug!(peer = %self.peer_id, newcomer = %issuer, "agentspaces: a newcomer without wire.authz=1 refused by the warranted group");
+            return refused(self, |c| &mut c.refused.policy);
+        }
         if !self.hub.admitted.contains_key(&issuer)
             && self.hub.admitted.len() >= self.hub.settings.max_members
         {
@@ -1230,6 +1236,9 @@ impl Actor {
             },
         );
         let now = self.now();
+        if self.warrants.is_some() {
+            self.warrants_member_hints(&issuer, &ad);
+        }
         self.members.hold_ad(issuer.clone(), ad, now);
         if let Some(link) = self.hub.accepted.get_mut(&id) {
             link.owner = Some(issuer.clone());
@@ -1532,12 +1541,23 @@ impl Actor {
                 self.note_hub_activity();
             }
         }
-        let targets: Vec<u64> = self.hub.routes.values().copied().collect();
+        let mut targets: Vec<(String, u64)> = self
+            .hub
+            .routes
+            .iter()
+            .map(|(member, id)| (member.clone(), *id))
+            .collect();
+        if self.gated()
+            && let Some(rumor) = bodies::parse_rumor(body)
+        {
+            // SPEC §7.5a (D29): never pushed to a member the stream is not pushed to.
+            targets.retain(|(member, _)| self.pushes_to(&rumor.stream_id, member));
+        }
         if targets.is_empty() {
             return;
         }
         let frame = self.signed_frame(KIND_RUMOR, body, None);
-        for id in targets {
+        for (_, id) in targets {
             let _ = self.offer_accepted(id, frame.clone(), Budget::Half);
         }
     }
@@ -1557,20 +1577,28 @@ impl Actor {
             Via::Accepted(id) => Some(id),
             _ => None,
         };
-        let targets: Vec<u64> = self
+        let mut targets: Vec<(String, u64)> = self
             .hub
             .routes
-            .values()
-            .copied()
-            .filter(|id| Some(*id) != from)
+            .iter()
+            .filter(|(_, id)| Some(**id) != from)
+            .map(|(member, id)| (member.clone(), *id))
             .collect();
-        let to_dialed = via != Via::Dialed && self.link.is_some() && !self.joining;
+        let mut to_dialed = via != Via::Dialed && self.link.is_some() && !self.joining;
+        if self.gated() {
+            // SPEC §7.5a (D29, D29c): a rumor goes only to members its stream is pushed to; a
+            // stream this peer holds no replica of is relayed only to the space's readers.
+            targets.retain(|(member, _)| self.pushes_to(&rumor.stream_id, member));
+            if to_dialed {
+                to_dialed = self.pushes_stream_to_seed(&rumor.stream_id);
+            }
+        }
         if targets.is_empty() && !to_dialed {
             return;
         }
         let body = bodies::rumor_body(&rumor.stream_id, &rumor.item_id, hops - 1, &rumor.payload);
         let frame = self.signed_frame(KIND_RUMOR, &body, None);
-        for id in targets {
+        for (_, id) in targets {
             let _ = self.offer_accepted(id, frame.clone(), Budget::Half);
         }
         if to_dialed {
@@ -1653,6 +1681,12 @@ impl Actor {
             return true;
         }
         if !self.hub.listening || !self.hub.settings.replicate_heard {
+            return false;
+        }
+        if self.check_attach(name).is_err() {
+            // AZ-E-04 (SPEC §7.5a): a closed space this peer neither reads nor writes is not
+            // replicated; the refusal is counted `no-read`.
+            bump(&mut self.hub.counters.spaces_refused);
             return false;
         }
         if self.hub.replicated.len() >= self.hub.settings.max_replicated_spaces
@@ -1779,13 +1813,39 @@ impl Actor {
             asked.truncate(MAX_DIGEST_STREAMS);
             bump(&mut self.hub.counters.digests_truncated);
         }
+        let mut deliver: HashMap<String, Vec<String>> = HashMap::new();
+        if self.gated() {
+            // SPEC §7.5a (D29): a stream not answered to the asker is left out of the answer,
+            // named nowhere in it, and counted; a drop box answers its reader with its own
+            // pending entries alone.
+            let mut kept = Vec::with_capacity(asked.len());
+            for (stream, remote) in asked {
+                match self.serving_to(stream, sender) {
+                    Serving::Full => kept.push((stream, remote)),
+                    Serving::Deliver => {
+                        if let Some(space) = stream.strip_prefix(STREAM_SPACE_PREFIX) {
+                            let offers = self.drop_box_offers(space, remote);
+                            deliver.insert(stream.to_owned(), offers);
+                        }
+                        kept.push((stream, remote));
+                    }
+                    Serving::Collect | Serving::None => {
+                        if self.holds_stream(stream) {
+                            self.withhold("pull", sender, stream);
+                        }
+                    }
+                }
+            }
+            asked = kept;
+        }
         let cursors = self
             .hub
             .admitted
             .get(sender)
             .map(|member| member.cursors.clone())
             .unwrap_or_default();
-        let (frames, next_cursors, truncated) = self.answer_digest(sender, &asked, &cursors);
+        let (frames, next_cursors, truncated) =
+            self.answer_digest(sender, &asked, &cursors, &deliver);
         if truncated {
             bump(&mut self.hub.counters.digests_truncated);
         }
@@ -1886,6 +1946,9 @@ impl Actor {
             let Some(space) = space_of(stream) else {
                 continue;
             };
+            if self.displaced_withheld(stream, sender) {
+                continue;
+            }
             if self.holds_displaced(&space)
                 && !wire_audit::same_stream(None, self.text_hash(stream).as_ref(), theirs)
             {
@@ -1901,6 +1964,9 @@ impl Actor {
             let Some(space) = space_of(stream) else {
                 continue;
             };
+            if self.displaced_withheld(stream, sender) {
+                continue;
+            }
             if self.holds_displaced(&space) {
                 held.push((stream.clone(), remote.clone()));
             }
@@ -1974,11 +2040,15 @@ impl Actor {
 
     /// The PULL_RESP bodies answering `asked` (stream, the asker's digest), the cursors to resume
     /// from next time, and whether the answer was cut short.
+    ///
+    /// A stream in `deliver` (this peer a drop box toward the asker, SPEC §7.5a D29b) is answered
+    /// with the signed states of the named entries, this peer's own, and nothing else.
     fn answer_digest(
         &self,
         asker: &str,
         asked: &[(&str, &[u8])],
         cursors: &HashMap<String, usize>,
+        deliver: &HashMap<String, Vec<String>>,
     ) -> (Vec<Vec<u8>>, HashMap<String, usize>, bool) {
         let now = self.now();
         // Java's registration order: the revocations, then the view and the advertisements, then
@@ -1994,7 +2064,10 @@ impl Actor {
         ordered.sort_by_key(|(stream, _)| rank(stream));
         let mut streams: Vec<(String, Vec<Piece<'_>>)> = Vec::new();
         for (stream, remote) in ordered {
-            let pieces = self.missing_pieces(asker, stream, remote, now);
+            let pieces = match deliver.get(*stream) {
+                Some(ids) => self.drop_box_pieces(stream, ids),
+                None => self.missing_pieces(asker, stream, remote, now),
+            };
             if !pieces.is_empty() {
                 streams.push(((*stream).to_owned(), pieces));
             }
@@ -2068,6 +2141,19 @@ impl Actor {
         }
         let frames = chunks.into_iter().map(encode_chunk).collect();
         (frames, next_cursors, truncated)
+    }
+
+    /// The signed states of a drop box's entries `ids` in `stream` (SPEC §7.5a, D29b).
+    fn drop_box_pieces<'a>(&'a self, stream: &str, ids: &[String]) -> Vec<Piece<'a>> {
+        let Some(slot) = stream
+            .strip_prefix(STREAM_SPACE_PREFIX)
+            .and_then(|space| self.spaces.get(space))
+        else {
+            return Vec::new();
+        };
+        ids.iter()
+            .filter_map(|entry_id| slot.store.signed_state(entry_id).map(Piece::State))
+            .collect()
     }
 
     /// What `asker` lacks of `stream`, given its digest.
@@ -2145,6 +2231,20 @@ impl Actor {
             .collect()
     }
 
+    /// This peer's full digests toward `partner` (SPEC §7.5a, D29; Java `GossipBus.fullDigests`):
+    /// a stream served `FULL` carries its digest, one this peer collects from the partner (a drop
+    /// box) carries the acknowledgements of the partner's own entries, and any other is left
+    /// out.
+    pub(super) fn full_digests_for(&mut self, partner: &str) -> Vec<(String, Vec<u8>)> {
+        let mut digests = Vec::new();
+        for stream in self.served_streams() {
+            if let Some(digest) = self.digest_for(partner, &stream) {
+                digests.push((stream, digest));
+            }
+        }
+        digests
+    }
+
     /// The streams this peer serves: the revocations, the view, the advertisements, and each open
     /// space, in that order.
     pub(super) fn served_streams(&self) -> Vec<String> {
@@ -2216,7 +2316,12 @@ impl Actor {
             bump(&mut self.hub.counters.rounds);
             return;
         }
-        let frames = pack_digests(self.full_digests());
+        let digests = if self.gated() {
+            self.full_digests_for(partner)
+        } else {
+            self.full_digests()
+        };
+        let frames = pack_digests(digests);
         self.expect_answer(partner);
         for frame in frames {
             let mut digests = Map::with_capacity(frame.len());

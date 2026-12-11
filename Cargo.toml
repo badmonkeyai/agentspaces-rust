@@ -20,7 +20,7 @@ members = ["crates/*", "examples/*"]
 exclude = ["examples/two-peers"]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.99"
 license = "Apache-2.0"
@@ -28,6 +28,16 @@ authors = ["Al Baker <al@badmonkey.ai>"]
 repository = "https://github.com/badmonkeyai/agentspaces-rust"
 homepage = "https://github.com/badmonkeyai/agentspaces-rust"
 readme = "README.md"
+
+# One feature set per shared dependency, whichever crates a build selects: Cargo builds a
+# dependency once per distinct feature set, and everything above it again with it, so
+# `cargo build -p aspace` after `cargo build --workspace` would otherwise rebuild the stack.
+# Members take these as they are; tests add only tokio's test-util.
+[workspace.dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["preserve_order", "raw_value"] }
+tokio = { version = "1.54.1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["env-filter", "fmt", "std"] }
 
 # Debug builds keep file and line numbers (panics and backtraces still point at the source line)
 # but not full debugger info, and dependencies carry none: full debug info was about a third of

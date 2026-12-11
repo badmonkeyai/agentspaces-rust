@@ -1,0 +1,983 @@
+// Copyright 2026 Bad Monkey, Inc.
+// Author: Al Baker
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! A warranted group's warrants on this peer (SPEC §7.5a; srad/authorization.md AZ-G-07,
+//! AZ-J-08), the Rust counterpart of Java's `GroupWarrants` and `WarrantsAdmission` over the
+//! sans-IO [`WarrantsIndex`]:
+//!
+//! - *The hints.* The peer advertises `wire.authz=1` and carries under `aspace:roles` the
+//!   grants only it holds (its launcher's, or a counted grant for one of its subjects that it
+//!   does not read from the `warrants` space). It reads every member's `aspace:roles`, and proves
+//!   each member's `delegation:<hash>` subject from the delegated credential it presents under
+//!   `aspace:join` (or a configured hint key), with the delegation's expiry and its signer's
+//!   trust (D25) applied at each judgement. A listening peer admits no candidate without
+//!   `wire.authz=1` but the founder, and neither peer holds such a member's advertisement.
+//! - *The writer's check.* A write, a take, a completion and a write renewal that the warrants
+//!   would refuse fail here with the explanation, before anything is signed or sent. A take
+//!   skips an entry the agent may not take, and fails at once only when it has no take right in
+//!   the space at all.
+//! - *The replica's check.* Every inbound state and claim that verified is judged per entry for
+//!   the transition's actor, as Java's `admitsState` and `mergeClaim` do: a new entry or a
+//!   renewal by its writer (`write`), a completion and a claim by its holder (`take`); a
+//!   withdrawal or a state already held is no privilege. A refusal on evidence that may be late
+//!   is acknowledged in the space's digest and forgotten whenever the warrants move, so
+//!   anti-entropy offers it again; a forged book or grant in `warrants` is dropped unacknowledged
+//!   and counted. Before the book counts every space is `closed` (D27).
+//! - *The reader's check (D29h).* An agent's local reads of a `closed` space follow the read
+//!   judgement for its own subjects ([`Actor::read_judgement`], [`Actor::agent_reads_entry`]);
+//!   whom the space is served to is [`secrecy`](super::secrecy)'s.
+//!
+//! A legacy group (no [`WarrantsConfig`](crate::peer::WarrantsConfig)) builds none of this and
+//! its frames and advertisements are unchanged.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::{Duration, Instant};
+
+use agentspaces_wire::cbor::{self, Map, Value};
+use agentspaces_wire::records;
+use agentspaces_wire::serving;
+use agentspaces_wire::social;
+use agentspaces_wire::warrants::{
+    self, Offer, PEER_ASKS, RoleGrant, WarrantsIndex, WarrantsRecord,
+};
+
+use super::{Actor, founder_of};
+use crate::peer::{DEFAULT_AGENT_NAME, PeerError, WarrantsConfig};
+
+/// How often one refusal of one writer, space and reason is logged (Java `Refusals`).
+const LOG_EVERY: Duration = Duration::from_secs(60);
+/// The most refusal log keys remembered.
+const MAX_LOG_KEYS: usize = 4096;
+/// Past this many refusals remembered for one space, only those its digest still acknowledges
+/// are kept (the acknowledgements themselves are capped at 8192 per space, SPEC §9.2 R7).
+const MAX_REMEMBERED_REFUSALS: usize = 2 * 8192;
+
+/// The warrants of the one warranted group a peer is in.
+pub(in crate::peer) struct WarrantsState {
+    /// The grants the configuration handed this peer before it joined (AZ-J-02).
+    sourced: Vec<RoleGrant>,
+    /// The hint keys whose values are delegated credentials: `aspace:join` first.
+    credential_hints: Vec<String>,
+    /// The index, once the founder is known (a join by GroupID learns it from the founding).
+    index: Option<WarrantsIndex>,
+    /// The index's [`WarrantsIndex::changes`] last acted on.
+    seen: u64,
+    /// The `aspace:roles` value this peer publishes, if any.
+    published: Option<String>,
+    /// The refusals acknowledged per space, forgotten when the warrants move.
+    refused: BTreeMap<String, BTreeSet<String>>,
+    /// When each (writer, space, reason) was last logged.
+    logged: HashMap<(String, String, String), Instant>,
+    /// The credential revocations held when the members' delegations were last proved.
+    credential_revocations: usize,
+}
+
+impl WarrantsState {
+    pub(in crate::peer) fn new(config: WarrantsConfig) -> Self {
+        let mut credential_hints = vec![social::HINT_KEY.to_owned()];
+        for key in config.credential_hints {
+            let key = key.trim().to_owned();
+            if !key.is_empty() && !credential_hints.contains(&key) {
+                credential_hints.push(key);
+            }
+        }
+        WarrantsState {
+            sourced: config.grants,
+            credential_hints,
+            index: None,
+            seen: 0,
+            published: None,
+            refused: BTreeMap::new(),
+            logged: HashMap::new(),
+            credential_revocations: 0,
+        }
+    }
+
+    /// The index, once bound.
+    pub(in crate::peer) fn index_mut(&mut self) -> Option<&mut WarrantsIndex> {
+        self.index.as_mut()
+    }
+
+    /// Binds `index` directly (unit tests of the actor's warranted paths).
+    #[cfg(test)]
+    pub(in crate::peer) fn bind_for_test(&mut self, index: WarrantsIndex) {
+        self.index = Some(index);
+    }
+}
+
+/// What an act is judged as: a record or a renewal (`write`), or a claim or a completion
+/// (`take`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::peer) enum Scope {
+    Write,
+    Take,
+}
+
+impl Scope {
+    fn verb(self) -> &'static str {
+        match self {
+            Scope::Write => warrants::WRITE,
+            Scope::Take => warrants::TAKE,
+        }
+    }
+}
+
+/// What a replica knows of the entry an act touches (Java `EntryFacts`).
+struct Facts {
+    kind: Option<String>,
+    owner: Option<String>,
+    tags: Map,
+    /// The payload of a record of a reserved warrants kind, when inline.
+    payload: Option<Vec<u8>>,
+}
+
+impl Facts {
+    /// The facts of a record map.
+    fn of_record(record: &Map) -> Facts {
+        let inline = record
+            .get("payloadRef")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+            && record.get("keyEpoch").is_none_or(Value::is_null);
+        Facts {
+            kind: record
+                .get("type")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            owner: record
+                .get("issuer")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            tags: record
+                .get("tags")
+                .and_then(Value::as_map)
+                .cloned()
+                .unwrap_or_default(),
+            payload: inline
+                .then(|| {
+                    record
+                        .get("payload")
+                        .and_then(Value::as_bytes)
+                        .map(<[u8]>::to_vec)
+                })
+                .flatten(),
+        }
+    }
+}
+
+/// A refusal: the reason, the explanation, and whether it is a forgery.
+struct Refused {
+    reason: String,
+    explain: String,
+    strikes: bool,
+}
+
+impl Actor {
+    /// Builds the index once the founder is known, takes the configured grants, proves this
+    /// peer's own delegations, and publishes its hint (Java `GroupWarrants.create`).
+    pub(super) fn warrants_bind(&mut self) {
+        let founder = self.founding.as_ref().and_then(founder_of);
+        let now = self.now();
+        let group = self.group.clone();
+        let Some(state) = self.warrants.as_mut() else {
+            return;
+        };
+        let Some(founder) = founder else {
+            return;
+        };
+        if state.index.is_some() {
+            return;
+        }
+        let mut index = WarrantsIndex::new(&group, &founder);
+        index.offer_hint(&state.sourced, now);
+        state.index = Some(index);
+        let own = self.peer_id.clone();
+        let hints = self.resource_hints.clone();
+        self.warrants_prove(&own, &hints);
+        let held: Vec<(String, Map)> = self
+            .members
+            .ids()
+            .into_iter()
+            .filter_map(|peer| self.members.get(&peer).cloned().map(|ad| (peer, ad)))
+            .collect();
+        for (peer, ad) in held {
+            self.warrants_member_hints(&peer, &ad);
+        }
+        self.warrants_republish();
+        // What was refused before the index existed is judged again now.
+        if let Some(state) = self.warrants.as_mut() {
+            state.seen = state.seen.wrapping_sub(1);
+        }
+        self.warrants_after();
+    }
+
+    /// Whether a candidate is refused for lacking `wire.authz=1` (AZ-J-08): every member of a
+    /// warranted group advertises it, the founder exempt.
+    pub(super) fn warrants_refuses_member(&self, issuer: &str, ad: &Map) -> bool {
+        if self.warrants.is_none() {
+            return false;
+        }
+        if self.founding.as_ref().and_then(founder_of).as_deref() == Some(issuer) {
+            return false;
+        }
+        hint_of(ad, warrants::AUTHZ_HINT) != Some(warrants::AUTHZ_HINT_VALUE)
+    }
+
+    /// A member's advertisement: its `aspace:roles` grants, and the delegations its credential
+    /// hints prove (Java `GroupWarrants.onHints`).
+    pub(super) fn warrants_member_hints(&mut self, peer: &str, ad: &Map) {
+        let now = self.now();
+        let Some(index) = self.warrants.as_mut().and_then(|w| w.index.as_mut()) else {
+            return;
+        };
+        if let Some(value) = hint_of(ad, warrants::ROLES_HINT) {
+            match warrants::read_hint(value) {
+                Ok(grants) => {
+                    index.offer_hint(&grants, now);
+                }
+                Err(error) => {
+                    tracing::debug!(member = %peer, %error, "agentspaces: a roles hint does not read");
+                }
+            }
+        }
+        let hints = ad
+            .get("resourceHints")
+            .and_then(Value::as_map)
+            .cloned()
+            .unwrap_or_default();
+        self.warrants_prove(peer, &hints);
+        self.warrants_after();
+    }
+
+    /// Proves the delegations a peer's credential hints carry, unless the group revoked them.
+    fn warrants_prove(&mut self, peer: &str, hints: &Map) {
+        let now = self.now();
+        let group = self.group.clone();
+        let registry = &self.registry;
+        let Some(state) = self.warrants.as_mut() else {
+            return;
+        };
+        let Some(index) = state.index.as_mut() else {
+            return;
+        };
+        let founder = index.founder().to_owned();
+        let proofs: Vec<_> = state
+            .credential_hints
+            .iter()
+            .filter_map(|key| hints.get(key.as_str()).and_then(Value::as_str))
+            .filter_map(|credential| {
+                warrants::proven_delegation(credential, peer, &group, &founder)
+            })
+            .filter(|proof| !registry.join_credential_revoked(&proof.hash))
+            .collect();
+        index.prove_delegations(peer, proofs, now);
+    }
+
+    /// The peer revocations held: a revoked signer has no standing.
+    pub(super) fn warrants_on_revocations(&mut self) {
+        let now = self.now();
+        let revoked: Vec<String> = self
+            .registry
+            .peers()
+            .keys()
+            .filter(|peer| self.registry.peer_revoked(peer))
+            .cloned()
+            .collect();
+        if let Some(index) = self.warrants.as_mut().and_then(|w| w.index.as_mut()) {
+            for peer in revoked {
+                index.note_revoked(&peer, now);
+            }
+        }
+        self.warrants_after();
+    }
+
+    /// The housekeeping tick: the view moves when the clock passes a grant's or a delegation's
+    /// bound, and the members' delegations are proved again when a credential revocation
+    /// landed.
+    pub(super) fn warrants_tick(&mut self) {
+        let now = self.now();
+        let revocations = self.registry.credentials().len();
+        let Some(state) = self.warrants.as_mut() else {
+            return;
+        };
+        let Some(index) = state.index.as_mut() else {
+            return;
+        };
+        index.book(now);
+        if state.credential_revocations != revocations {
+            state.credential_revocations = revocations;
+            let held: Vec<(String, Map)> = self
+                .members
+                .ids()
+                .into_iter()
+                .filter_map(|peer| {
+                    self.members
+                        .get(&peer)
+                        .and_then(|ad| ad.get("resourceHints"))
+                        .and_then(Value::as_map)
+                        .cloned()
+                        .map(|hints| (peer, hints))
+                })
+                .collect();
+            for (peer, hints) in held {
+                self.warrants_prove(&peer, &hints);
+            }
+        }
+        self.warrants_after();
+    }
+
+    /// After anything that may move the warrants: when they moved, every refusal acknowledged
+    /// is forgotten, so anti-entropy offers it again (AZ-J-07), and the hint is republished.
+    pub(super) fn warrants_after(&mut self) {
+        let Some(state) = self.warrants.as_mut() else {
+            return;
+        };
+        let Some(index) = state.index.as_ref() else {
+            return;
+        };
+        if index.changes() == state.seen {
+            return;
+        }
+        state.seen = index.changes();
+        let refused = std::mem::take(&mut state.refused);
+        for (space, lines) in refused {
+            if let Some(slot) = self.spaces.get_mut(&space) {
+                for line in lines {
+                    slot.store.unacknowledge(&line);
+                }
+            }
+        }
+        self.warrants_republish();
+        // D29: whom each closed space is served to may have moved; the turn's end runs the
+        // targeted rounds ([`Actor::after_serving_moved`]).
+        self.note_serving_moved();
+    }
+
+    /// Republishes this peer's `aspace:roles` hint when its grants changed (Java
+    /// `GroupWarrants.republish`): at most four, within 2 KiB, peer subjects first, and only
+    /// grants every member does not already read in `warrants`.
+    fn warrants_republish(&mut self) {
+        let now = self.now();
+        let me = format!("{}/{PEER_ASKS}", self.peer_id);
+        let agent_prefix = format!("{}{}/", warrants::AGENT_PREFIX, self.peer_id);
+        let Some(state) = self.warrants.as_mut() else {
+            return;
+        };
+        let Some(index) = state.index.as_mut() else {
+            return;
+        };
+        let mine = index.subjects_of(&me, now);
+        let counted = index.grants(now);
+        let mut grants: Vec<RoleGrant> = counted
+            .iter()
+            .filter(|(subject, grant)| {
+                (mine.contains(subject) || subject.starts_with(&agent_prefix))
+                    && !index.held_in_space(grant)
+            })
+            .map(|(_, grant)| grant.clone())
+            .collect();
+        for g in &state.sourced {
+            let newest = counted
+                .get(&g.subject)
+                .is_none_or(|c| RoleGrant::newest_order(g, c).is_ge());
+            if !grants.contains(g) && !index.held_in_space(g) && newest {
+                grants.push(g.clone());
+            }
+        }
+        let rank = |g: &RoleGrant| {
+            if g.subject.starts_with(warrants::PEER_PREFIX) {
+                0
+            } else if g.subject.starts_with(warrants::DELEGATION_PREFIX) {
+                1
+            } else {
+                2
+            }
+        };
+        grants.sort_by(|a, b| rank(a).cmp(&rank(b)).then(RoleGrant::newest_order(b, a)));
+        let carried = warrants::fit_hint(&grants);
+        let value = if carried.is_empty() {
+            None
+        } else {
+            warrants::hint(&carried).ok()
+        };
+        if value == state.published {
+            return;
+        }
+        state.published.clone_from(&value);
+        match value {
+            Some(value) => {
+                self.resource_hints.insert(warrants::ROLES_HINT, value);
+            }
+            None => {
+                self.resource_hints.remove(warrants::ROLES_HINT);
+            }
+        }
+        if self.link.is_some() || self.hub.listening {
+            self.introduce();
+        }
+    }
+
+    // ----------------------------------------------------------------------------- judging
+
+    /// Java `WarrantsAdmission.admitsEntry`: whether `agent` may perform `scope` on the entry
+    /// `facts` describe in `space` now (the coarse question when `facts` is `None`). A
+    /// refusal is counted and logged.
+    fn warrants_judge(
+        &mut self,
+        agent: &str,
+        space: &str,
+        scope: Scope,
+        facts: Option<&Facts>,
+    ) -> Result<(), Refused> {
+        let now = self.now();
+        let Some(state) = self.warrants.as_mut() else {
+            return Ok(());
+        };
+        let Some(index) = state.index.as_mut() else {
+            // A join by GroupID before its founding: nothing can be judged, so nothing counts.
+            return Err(Refused {
+                reason: "no-book".to_owned(),
+                explain:
+                    "the group's founding has not arrived, so its warrants cannot be judged yet"
+                        .to_owned(),
+                strikes: false,
+            });
+        };
+        let verb = scope.verb();
+        let result = match facts {
+            None => coarse(index, agent, space, scope, now),
+            Some(facts) if space == warrants::SPACE => {
+                admits_warrants(index, agent, scope, facts, now)
+            }
+            Some(facts) => {
+                let own = scope == Scope::Write || facts.owner.as_deref() == Some(agent);
+                let decision = index.judge(
+                    agent,
+                    verb,
+                    space,
+                    facts.kind.as_deref(),
+                    own,
+                    &facts.tags,
+                    now,
+                );
+                if decision.permitted {
+                    if decision.officer && scope == Scope::Write {
+                        let subject = officer_subject(index, agent, now);
+                        index.refusals_mut().officer_wrote(&subject, now);
+                    }
+                    Ok(())
+                } else {
+                    Err(Refused {
+                        reason: decision.reason.unwrap_or_default(),
+                        explain: decision.explain,
+                        strikes: false,
+                    })
+                }
+            }
+        };
+        if let Err(refused) = &result {
+            index.refusals_mut().refused(space, verb, &refused.reason);
+            let (reason, explain) = (refused.reason.clone(), refused.explain.clone());
+            self.warrants_log(agent, space, verb, &reason, &explain);
+        }
+        result
+    }
+
+    /// Logs a refusal once a minute per (agent, space, reason) (Java `Refusals`).
+    fn warrants_log(&mut self, agent: &str, space: &str, verb: &str, reason: &str, explain: &str) {
+        let Some(state) = self.warrants.as_mut() else {
+            return;
+        };
+        let key = (agent.to_owned(), space.to_owned(), reason.to_owned());
+        let due = state
+            .logged
+            .get(&key)
+            .is_none_or(|at| at.elapsed() >= LOG_EVERY);
+        if due {
+            if state.logged.len() >= MAX_LOG_KEYS {
+                state.logged.clear();
+            }
+            state.logged.insert(key, Instant::now());
+            tracing::info!(
+                peer = %self.peer_id,
+                writer = %agent,
+                space,
+                verb,
+                reason,
+                "agentspaces: warrants refused: {explain}"
+            );
+        }
+    }
+
+    // ------------------------------------------------------------ local reads (D29h)
+
+    /// D29h: whether `agent` reads every entry of `space` now (Java `readsAll`): always in a
+    /// legacy group, in a space that is not `closed`, and in `warrants`.
+    pub(super) fn agent_reads_all(&mut self, agent: &str, space: &str) -> bool {
+        let now = self.now();
+        let Some(state) = self.warrants.as_mut() else {
+            return true;
+        };
+        match state.index.as_mut() {
+            Some(index) => warrants::reads_all(index, agent, space, now),
+            None => space == warrants::SPACE,
+        }
+    }
+
+    /// D29h: the judgement of one agent's local read of `space` (Java
+    /// `ReplicatedSpace.readable`): `Ok(false)` when it reads every entry; `Ok(true)` when it
+    /// reads only some, each then judged by [`Actor::agent_reads_entry`]; an error, at once,
+    /// naming what it needs, when it may read no entry of the space and holds no entry of its own
+    /// there (counted with verb `read` and logged as a write's refusal is). D44: an agent always
+    /// reads the entries it issued itself, so one that holds an entry of its own reads those, as
+    /// this replica holds them.
+    pub(super) fn read_judgement(&mut self, agent: &str, space: &str) -> Result<bool, PeerError> {
+        if self.agent_reads_all(agent, space) {
+            return Ok(false);
+        }
+        let now = self.now();
+        let Some(index) = self.warrants.as_mut().and_then(|w| w.index.as_mut()) else {
+            return Err(not_admitted(
+                agent,
+                "read",
+                space,
+                "the group's founding has not arrived, so its warrants cannot be judged yet",
+            ));
+        };
+        let issued = self
+            .spaces
+            .get(space)
+            .is_some_and(|slot| slot.store.holds_live_of(agent, now));
+        if issued || warrants::reads_any(index, agent, space, now) {
+            return Ok(true);
+        }
+        let explain = warrants::explain_read(index, agent, space, now);
+        let reason = index
+            .judge(agent, warrants::READ, space, None, false, &Map::new(), now)
+            .reason
+            .unwrap_or_default();
+        self.warrants_log(agent, space, warrants::READ, &reason, &explain);
+        Err(not_admitted(agent, "read", space, &explain))
+    }
+
+    /// D29h, per entry (Java `admitsRead`): whether `agent` may read the entry `entry_id` of
+    /// `space`: a permission of its roles covers reading its kind, or taking it, or (D44) the
+    /// agent issued it.
+    pub(super) fn agent_reads_entry(&mut self, agent: &str, space: &str, entry_id: &str) -> bool {
+        let now = self.now();
+        let (kind, own) = {
+            let record = self
+                .spaces
+                .get(space)
+                .and_then(|slot| slot.store.state(entry_id))
+                .and_then(|state| state.get("record"))
+                .and_then(Value::as_map);
+            (
+                record
+                    .and_then(|r| r.get("type"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                record.and_then(|r| r.get("issuer")).and_then(Value::as_str) == Some(agent),
+            )
+        };
+        let Some(state) = self.warrants.as_mut() else {
+            return true;
+        };
+        match state.index.as_mut() {
+            Some(index) => warrants::admits_read(index, agent, space, kind.as_deref(), own, now),
+            None => space == warrants::SPACE,
+        }
+    }
+
+    /// The replica's check of one inbound state that verified (Java `admitsState`): whether it
+    /// may fold. A refusal on late evidence is acknowledged until the warrants move.
+    pub(super) fn warrants_admit_state(&mut self, space: &str, dto: &Map) -> bool {
+        if self.warrants.is_none() {
+            return true;
+        }
+        let Some(entry_id) = records::state_entry_id(dto).map(str::to_owned) else {
+            return true; // malformed: the fold refuses it
+        };
+        let (actor, scope, facts) = {
+            let Some(slot) = self.spaces.get(space) else {
+                return true;
+            };
+            let local = slot.store.state(&entry_id);
+            let incoming = dto.get("record").and_then(Value::as_map);
+            match local {
+                Some(local) => {
+                    let completed =
+                        |state: &Map| state.get("completed").and_then(Value::as_bool) == Some(true);
+                    if completed(dto) && !completed(local) {
+                        let holder = slot
+                            .store
+                            .claim_of(&entry_id)
+                            .and_then(|claim| claim.get("holder"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        let Some(holder) = holder else {
+                            return true; // no claim to attribute it to: the fold refuses it
+                        };
+                        let Some(record) = local.get("record").and_then(Value::as_map) else {
+                            return true;
+                        };
+                        (holder, Scope::Take, Facts::of_record(record))
+                    } else if completed(dto) || !lease_newer(dto, local) {
+                        return true; // held already, or a withdrawal: no privilege
+                    } else {
+                        // A renewal: the issuer must still be admitted to write.
+                        let Some(record) =
+                            incoming.or_else(|| local.get("record").and_then(Value::as_map))
+                        else {
+                            return true;
+                        };
+                        let Some(issuer) = record.get("issuer").and_then(Value::as_str) else {
+                            return true;
+                        };
+                        (issuer.to_owned(), Scope::Write, Facts::of_record(record))
+                    }
+                }
+                None => {
+                    let Some(record) = incoming else {
+                        return true; // recordless: the fold keeps it pending or refuses it
+                    };
+                    let Some(issuer) = record.get("issuer").and_then(Value::as_str) else {
+                        return true;
+                    };
+                    (issuer.to_owned(), Scope::Write, Facts::of_record(record))
+                }
+            }
+        };
+        match self.warrants_judge(&actor, space, scope, Some(&facts)) {
+            Ok(()) => true,
+            Err(refused) => {
+                if refused.strikes {
+                    super::bump(&mut self.counters.warrants_forged);
+                } else {
+                    self.acknowledge_refused_state(space, &entry_id, dto);
+                    self.warrants_remember(space, serving::state_line(&entry_id, dto));
+                }
+                super::bump(&mut self.counters.warrants_refused);
+                self.warrants_after();
+                false
+            }
+        }
+    }
+
+    /// The replica's check of one inbound claim whose signature verified (Java `mergeClaim`):
+    /// its holder needs `take` on the entry.
+    pub(super) fn warrants_admit_claim(
+        &mut self,
+        space: &str,
+        entry_id: &str,
+        signed: &Map,
+    ) -> bool {
+        if self.warrants.is_none() {
+            return true;
+        }
+        let Some(holder) = signed
+            .get("claim")
+            .and_then(|claim| claim.get("holder"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            return true;
+        };
+        let facts = self
+            .spaces
+            .get(space)
+            .and_then(|slot| slot.store.state(entry_id))
+            .and_then(|state| state.get("record"))
+            .and_then(Value::as_map)
+            .map_or(
+                Facts {
+                    kind: None,
+                    owner: None,
+                    tags: Map::new(),
+                    payload: None,
+                },
+                Facts::of_record,
+            );
+        match self.warrants_judge(&holder, space, Scope::Take, Some(&facts)) {
+            Ok(()) => true,
+            Err(_) => {
+                self.acknowledge_refused_claim(space, entry_id, signed);
+                self.warrants_remember(space, serving::claim_line(entry_id, signed));
+                super::bump(&mut self.counters.warrants_refused);
+                false
+            }
+        }
+    }
+
+    /// Remembers a refusal acknowledged in `space`'s digest, to forget when the warrants move.
+    fn warrants_remember(&mut self, space: &str, line: String) {
+        let Some(state) = self.warrants.as_mut() else {
+            return;
+        };
+        let lines = state.refused.entry(space.to_owned()).or_default();
+        lines.insert(line);
+        if lines.len() > MAX_REMEMBERED_REFUSALS
+            && let Some(slot) = self.spaces.get(space)
+        {
+            lines.retain(|line| slot.store.is_acknowledged(line));
+        }
+    }
+
+    /// The writer's check of a write (AZ-E-01): refused here, naming the missing permission,
+    /// before anything is signed or sent. A book or grant this peer writes into `warrants`
+    /// counts at once.
+    pub(super) fn warrants_check_write(
+        &mut self,
+        agent: &str,
+        space: &str,
+        type_name: &str,
+        payload: &Value,
+        tags: &Map,
+    ) -> Result<(), PeerError> {
+        if self.warrants.is_none() {
+            return Ok(());
+        }
+        let facts = Facts {
+            kind: Some(type_name.to_owned()),
+            owner: Some(agent.to_owned()),
+            tags: tags.clone(),
+            payload: (space == warrants::SPACE).then(|| cbor::encode(payload)),
+        };
+        let result = self.warrants_judge(agent, space, Scope::Write, Some(&facts));
+        self.warrants_after();
+        result.map_err(|refused| not_admitted(agent, "write", space, &refused.explain))
+    }
+
+    /// The writer's check of a take of one entry: `Ok(false)` when the agent may not take this
+    /// entry (it is skipped), an error when it has no take right in the space at all.
+    pub(super) fn warrants_check_take(
+        &mut self,
+        agent: &str,
+        space: &str,
+        entry_id: &str,
+        operation: &str,
+    ) -> Result<bool, PeerError> {
+        if self.warrants.is_none() {
+            return Ok(true);
+        }
+        let record = self
+            .spaces
+            .get(space)
+            .and_then(|slot| slot.store.state(entry_id))
+            .and_then(|state| state.get("record"))
+            .and_then(Value::as_map)
+            .cloned();
+        if let Err(refused) = self.warrants_judge(agent, space, Scope::Take, None) {
+            return Err(not_admitted(agent, operation, space, &refused.explain));
+        }
+        let Some(record) = record else {
+            return Ok(true);
+        };
+        match self.warrants_judge(agent, space, Scope::Take, Some(&Facts::of_record(&record))) {
+            Ok(()) => Ok(true),
+            Err(_) if operation == "take" => Ok(false),
+            Err(refused) => Err(not_admitted(agent, operation, space, &refused.explain)),
+        }
+    }
+
+    /// The writer's check of a renewal of its own entry: a write of the entry again.
+    pub(super) fn warrants_check_renew(
+        &mut self,
+        agent: &str,
+        space: &str,
+        entry_id: &str,
+    ) -> Result<(), PeerError> {
+        if self.warrants.is_none() {
+            return Ok(());
+        }
+        let Some(record) = self
+            .spaces
+            .get(space)
+            .and_then(|slot| slot.store.state(entry_id))
+            .and_then(|state| state.get("record"))
+            .and_then(Value::as_map)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        self.warrants_judge(agent, space, Scope::Write, Some(&Facts::of_record(&record)))
+            .map_err(|refused| not_admitted(agent, "renew", space, &refused.explain))
+    }
+
+    /// The agent id acting: the agent's, or this peer's default agent.
+    pub(super) fn warrants_actor(&self, agent: Option<&str>) -> String {
+        agent.map_or_else(|| self.identity.agent(DEFAULT_AGENT_NAME), str::to_owned)
+    }
+}
+
+/// The coarse question (Java `WarrantsAdmission.admits`): an officer may; in `warrants` anyone
+/// may offer a signed record and only an officer takes; elsewhere the agent may when the
+/// posture gives it its own entries or a role gives it any, or a role names the space for the
+/// verb with a kind.
+fn coarse(
+    index: &mut WarrantsIndex,
+    agent: &str,
+    space: &str,
+    scope: Scope,
+    now: i64,
+) -> Result<(), Refused> {
+    if index.is_officer(agent, now) {
+        return Ok(());
+    }
+    if space == warrants::SPACE {
+        return if scope == Scope::Write {
+            Ok(())
+        } else {
+            Err(Refused {
+                reason: "posture".to_owned(),
+                explain: format!("{} {} needs officer", scope.verb(), warrants::SPACE),
+                strikes: false,
+            })
+        };
+    }
+    let verb = scope.verb();
+    let none = Map::new();
+    let own = index.judge(agent, verb, space, None, true, &none, now);
+    if own.permitted
+        || index
+            .judge(agent, verb, space, None, false, &none, now)
+            .permitted
+    {
+        return Ok(());
+    }
+    let named = index.book(now).cloned().is_some_and(|book| {
+        index.roles(agent, now).iter().any(|role| {
+            book.role(role).is_some_and(|custom| {
+                custom.grants.iter().any(|p| {
+                    !p.is_operation() && p.verb() == verb && warrants::covers_space(p, space)
+                })
+            })
+        })
+    });
+    if named {
+        return Ok(());
+    }
+    Err(Refused {
+        reason: own.reason.unwrap_or_default(),
+        explain: own.explain,
+        strikes: false,
+    })
+}
+
+/// Java `WarrantsAdmission.admitsWarrants`: a book or grant written into `warrants` counts by
+/// its signer's standing and is offered to the index; anything else there needs officer.
+fn admits_warrants(
+    index: &mut WarrantsIndex,
+    agent: &str,
+    scope: Scope,
+    facts: &Facts,
+    now: i64,
+) -> Result<(), Refused> {
+    let record_kind = matches!(
+        facts.kind.as_deref(),
+        Some(warrants::BOOK_TYPE | warrants::GRANT_TYPE)
+    );
+    if scope == Scope::Write && record_kind {
+        let record = facts.payload.as_deref().and_then(|payload| {
+            WarrantsRecord::read(facts.kind.as_deref().unwrap_or_default(), payload)
+        });
+        let verdict = index.judge_record(record.as_ref(), agent, now);
+        if !verdict.counts {
+            return Err(Refused {
+                reason: verdict.reason.unwrap_or_default(),
+                explain: verdict.explain,
+                strikes: verdict.strikes,
+            });
+        }
+        match record {
+            Some(WarrantsRecord::Book(book)) => {
+                let _: Offer = index.offer_book(&book, now);
+            }
+            Some(WarrantsRecord::Grant(grant)) => {
+                let _: Offer = index.offer_grant(&grant, now, true);
+            }
+            None => {}
+        }
+        if index.is_officer(agent, now) {
+            let subject = officer_subject(index, agent, now);
+            index.refusals_mut().officer_wrote(&subject, now);
+        }
+        return Ok(());
+    }
+    if index.is_officer(agent, now) {
+        if scope == Scope::Write {
+            let subject = officer_subject(index, agent, now);
+            index.refusals_mut().officer_wrote(&subject, now);
+        }
+        return Ok(());
+    }
+    Err(Refused {
+        reason: "posture".to_owned(),
+        explain: format!(
+            "{} {} needs officer: only books and grants from signers with standing are written there",
+            scope.verb(),
+            warrants::SPACE
+        ),
+        strikes: false,
+    })
+}
+
+/// The subject an officer's write is counted under: its agent when the book lists the agent,
+/// else its peer.
+fn officer_subject(index: &mut WarrantsIndex, agent: &str, now: i64) -> String {
+    let agent_subject = warrants::agent_subject(agent);
+    let peer = warrants::peer_of(agent);
+    if peer != index.founder() && index.officers(now).contains(&agent_subject) {
+        agent_subject
+    } else {
+        warrants::peer_subject(peer)
+    }
+}
+
+fn not_admitted(agent: &str, operation: &str, space: &str, explain: &str) -> PeerError {
+    PeerError::NotAdmitted {
+        agent: agent.to_owned(),
+        operation: operation.to_owned(),
+        space: space.to_owned(),
+        explain: explain.to_owned(),
+    }
+}
+
+/// A resource hint of an advertisement.
+fn hint_of<'a>(ad: &'a Map, key: &str) -> Option<&'a str> {
+    ad.get("resourceHints")
+        .and_then(|hints| hints.get(key))
+        .and_then(Value::as_str)
+}
+
+/// Whether the incoming state's lease register is newer than the held one's (a renewal).
+fn lease_newer(incoming: &Map, held: &Map) -> bool {
+    let stamp = |state: &Map| {
+        state
+            .get("leaseStamp")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    match (stamp(incoming), stamp(held)) {
+        (Some(a), Some(b)) => match (
+            agentspaces_wire::hlc::Stamp::parse(&a),
+            agentspaces_wire::hlc::Stamp::parse(&b),
+        ) {
+            (Some(a), Some(b)) => a > b,
+            _ => false,
+        },
+        _ => false,
+    }
+}

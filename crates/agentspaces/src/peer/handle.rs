@@ -125,7 +125,16 @@ impl Peer {
             horizon,
             horizon_engage_rounds,
             bootstrap,
+            warrants,
         } = config;
+        if warrants.is_some() && matches!(group, GroupSpec::FoundingText(_)) {
+            // SPEC §7.5a: the founder's key roots every right, so only a signed founding is
+            // warranted (Java's starter names the same two ways in).
+            return Err(PeerError::InvalidArgument(
+                "a warranted group needs a signed founding: join it with a founding-document or by                  its GroupID (join), not a founding text"
+                    .to_owned(),
+            ));
+        }
         let (group_id, founding, joining) = resolve_group(&group)?;
         let listening = !listen_config.listeners.is_empty();
         if listen_config.require_attestation {
@@ -213,6 +222,7 @@ impl Peer {
                 replicate: listen_config.replicate,
                 dial_counts,
                 wakes: wakes_tx,
+                warrants,
             },
             dialed,
         );
@@ -532,6 +542,112 @@ impl Peer {
         .await?
     }
 
+    /// Reads this peer's warrants (SPEC §7.5a; Java's `Warrants` view): `read` runs on the
+    /// group's index at the space clock's `now` (epoch milliseconds), so it can ask
+    /// [`roles`](agentspaces_wire::warrants::WarrantsIndex::roles),
+    /// [`judge`](agentspaces_wire::warrants::WarrantsIndex::judge) (the `permits` and `explain`
+    /// of Java), [`authorizes`](agentspaces_wire::warrants::WarrantsIndex::authorizes) (the
+    /// `SPACE_READ`, `SPACE_WRITE` and `SPACE_TAKE` questions),
+    /// [`officers`](agentspaces_wire::warrants::WarrantsIndex::officers),
+    /// [`book`](agentspaces_wire::warrants::WarrantsIndex::book) and the
+    /// [`refusals`](agentspaces_wire::warrants::WarrantsIndex::refusals). `None` in a legacy
+    /// group, and in a group joined by id until its founding arrived.
+    pub async fn warrants<R: Send + 'static>(
+        &self,
+        read: impl FnOnce(&mut agentspaces_wire::warrants::WarrantsIndex, i64) -> R + Send + 'static,
+    ) -> Option<R> {
+        self.call(move |actor| actor.with_warrants(read))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Writes a signed role book or grant this peer signed into the group's `warrants` space
+    /// (Java `GroupWarrants.writeBook` and `grant`): a book under its 365-day lease, a grant
+    /// under a lease that ends at its `notAfter`. Its signer must be this peer (a signer writes
+    /// its own records) with the standing its rules need, or the write is refused here
+    /// ([`PeerError::NotAdmitted`]). Answers the entry's id.
+    pub async fn write_warrant(
+        &self,
+        record: agentspaces_wire::warrants::WarrantsRecord,
+    ) -> Result<String, PeerError> {
+        use agentspaces_wire::warrants::{self, WarrantsRecord};
+        let now = self.clock.now_ms();
+        let (type_name, payload, lease) = match &record {
+            WarrantsRecord::Book(book) => (
+                warrants::BOOK_TYPE,
+                book.to_value(),
+                warrants::BOOK_LEASE_MILLIS,
+            ),
+            WarrantsRecord::Grant(grant) => (
+                warrants::GRANT_TYPE,
+                grant.to_value(),
+                grant.not_after.millis().saturating_sub(now).max(1),
+            ),
+        };
+        self.write_entry(warrants::SPACE, type_name, payload, lease, Map::new(), None)
+            .await
+    }
+
+    /// How this peer serves `space`'s stream to the member `peer` now (SPEC §7.5a *Read
+    /// secrecy*, D29; Java `ReplicatedSpace.servingTo`): `Full` for every space of a legacy
+    /// group and every space that is not `closed`; for a `closed` one by this replica's own
+    /// counted book for both peers ([`Serving`](agentspaces_wire::warrants::Serving)).
+    pub async fn serving_to(
+        &self,
+        space: &str,
+        peer: &str,
+    ) -> Result<agentspaces_wire::warrants::Serving, PeerError> {
+        let stream = format!("{}{space}", agentspaces_wire::bodies::STREAM_SPACE_PREFIX);
+        let peer = peer.to_owned();
+        self.call(move |actor| actor.serving_to(&stream, &peer))
+            .await
+    }
+
+    /// Whether this peer's replica of `space` is a drop box now (SPEC §7.5a, D29b; Java
+    /// `ReplicatedSpace.dropBox`): its peer may write the `closed` space and may not read it.
+    pub async fn is_drop_box(&self, space: &str) -> Result<bool, PeerError> {
+        let space = space.to_owned();
+        self.call(move |actor| actor.is_drop_box(&space)).await
+    }
+
+    /// The acknowledgements this replica offers the drop box `peer` for `space` (SPEC §7.5a,
+    /// D29b and D29i; Java `ReplicatedSpace.acknowledgementsFor`): an `e:<id>=<hash>` line for
+    /// each entry `peer` wrote that is held here, naming the state its writer wrote.
+    pub async fn acknowledgements_for(
+        &self,
+        space: &str,
+        peer: &str,
+    ) -> Result<Vec<u8>, PeerError> {
+        let space = space.to_owned();
+        let peer = peer.to_owned();
+        self.call(move |actor| actor.acknowledgements_for(&space, &peer))
+            .await
+    }
+
+    /// Whether this peer serves the bytes of a payload (a block CID or a content root) to the
+    /// member `requester` (SPEC §7.5a, D29d; Java `GossipBus.servesPayload`): a payload no
+    /// `closed` space references is served as before; one that such a space's entries
+    /// reference only to a member the space answers. A refusal is counted (`payload`). The
+    /// content swarm asks it before serving pieces, manifests and tree roots.
+    pub async fn serves_payload(&self, requester: &str, reference: &str) -> bool {
+        self.serves_payloads(requester, vec![reference.to_owned()])
+            .await
+    }
+
+    /// [`Peer::serves_payload`] for every one of `references` in one call: whether each is served
+    /// to `requester` (the first refused stops the judgement).
+    pub async fn serves_payloads(&self, requester: &str, references: Vec<String>) -> bool {
+        let requester = requester.to_owned();
+        self.call(move |actor| {
+            references
+                .iter()
+                .all(|reference| actor.serves_payload(&requester, reference))
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     /// The joined states of a space, in the order their entries first folded.
     pub async fn space_states(&self, space: &str) -> Vec<Map> {
         let space = space.to_owned();
@@ -748,9 +864,11 @@ impl Peer {
         space: &str,
         template: Template,
         limit: usize,
+        agent: Option<String>,
+        take: bool,
     ) -> Result<Vec<EntryView>, SpaceError> {
         let space = space.to_owned();
-        self.call(move |actor| actor.space_find(&space, &template, limit))
+        self.call(move |actor| actor.space_find(&space, &template, limit, agent.as_deref(), take))
             .await?
     }
 
@@ -758,9 +876,10 @@ impl Peer {
         &self,
         space: &str,
         template: Template,
+        agent: Option<String>,
     ) -> Result<usize, SpaceError> {
         let space = space.to_owned();
-        self.call(move |actor| actor.space_pending(&space, &template))
+        self.call(move |actor| actor.space_pending(&space, &template, agent.as_deref()))
             .await?
     }
 
@@ -768,12 +887,12 @@ impl Peer {
         &self,
         space: &str,
         entry_id: &str,
+        agent: Option<String>,
     ) -> Result<Option<EntryView>, SpaceError> {
         let space = space.to_owned();
         let entry_id = entry_id.to_owned();
-        Ok(self
-            .call(move |actor| actor.space_entry(&space, &entry_id))
-            .await?)
+        self.call(move |actor| actor.space_entry(&space, &entry_id, agent.as_deref()))
+            .await?
     }
 
     pub(crate) async fn space_claim(
@@ -900,9 +1019,10 @@ impl Peer {
         space: &str,
         template: Template,
         queue: Arc<WatchQueue>,
+        agent: Option<String>,
     ) -> Result<(), SpaceError> {
         let space = space.to_owned();
-        self.call(move |actor| actor.space_watch(&space, template, queue))
+        self.call(move |actor| actor.space_watch(&space, template, queue, agent.as_deref()))
             .await?
     }
 }

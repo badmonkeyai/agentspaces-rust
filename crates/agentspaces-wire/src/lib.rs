@@ -37,6 +37,9 @@
 //! - [`trie`], [`audit`], [`reconcile`]: the fingerprinted trie of a space, the `DIGEST` fields
 //!   `tree`, `ids`, `budget`, and `sketch` with `PULL_RESP.remainder` and their form rules, and
 //!   the audit's sessions, descent, and fetch queue (SPEC annex I.6, v0.1.35, `wire.ae=2`).
+//! - [`warrants`]: the roles, postures and permissions of a warranted group (SPEC §7.5a, v0.1.39
+//!   draft): `RoleBook#v1` and `RoleGrant#v1` read strictly, the signer rules, the
+//!   `aspace:roles` hint, delegation proofs, and the index a replica judges every entry by.
 //!
 //! # What SPEC v0.1.29 to v0.1.33 changed here
 //!
@@ -98,3 +101,4 @@ pub mod time;
 pub mod trie;
 mod util;
 pub mod vote;
+pub mod warrants;

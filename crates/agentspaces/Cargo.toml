@@ -29,19 +29,19 @@ keywords = ["agents", "p2p", "multi-agent", "tuple-space", "ai"]
 categories = ["network-programming", "asynchronous"]
 
 [dependencies]
-agentspaces-derive = { version = "0.5.0", path = "../agentspaces-derive" }
-agentspaces-wire = { version = "0.5.0", path = "../agentspaces-wire" }
+agentspaces-derive = { version = "0.8.0", path = "../agentspaces-derive" }
+agentspaces-wire = { version = "0.8.0", path = "../agentspaces-wire" }
 base64 = "0.23.1"
 futures-core = "0.3"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 rustls = "0.23"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { workspace = true }
 serde-saphyr = { version = "1.1.0", default-features = false, features = ["deserialize"] }
 serde_bytes = "0.11.19"
-serde_json = { version = "1.0.154", features = ["preserve_order"] }
+serde_json = { workspace = true }
 thiserror = "2"
 time = { version = "0.3", default-features = false }
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "signal"] }
+tokio = { workspace = true }
 tokio-rustls = "0.26"
 tracing = "0.1.44"
 x509-parser = "0.18"
@@ -56,8 +56,8 @@ workspace = true
 
 [dev-dependencies]
 hex = "0.4.3"
-serde_json = "1.0.154"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "test-util"] }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 # The derive macro's compile-fail cases (tests/ui) run here, through the crate that re-exports it.
 trybuild = "1.0.122"
 

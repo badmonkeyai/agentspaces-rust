@@ -125,6 +125,9 @@ pub(in crate::peer) struct Watcher {
     space: String,
     template: Template,
     queue: Arc<WatchQueue>,
+    /// The agent the watch reads as (SPEC §7.5a, D29h): its events leave out what that agent
+    /// may not read.
+    agent: String,
 }
 
 /// A transition waiting for its entry's payload block.
@@ -466,12 +469,66 @@ impl Actor {
 
     /// An entry of `space` by id, completed or not, with its payload; `None` when not held (or
     /// its payload block is still on its way, which is then asked for).
-    pub(crate) fn space_entry(&mut self, space: &str, entry_id: &str) -> Option<EntryView> {
+    ///
+    /// SPEC §7.5a (D29h): on a `closed` space the entry is read as `agent` (this peer's default
+    /// agent when `None`): an agent that may read no entry there is refused at once, and an
+    /// entry it may not read is not answered.
+    pub(crate) fn space_entry(
+        &mut self,
+        space: &str,
+        entry_id: &str,
+        agent: Option<&str>,
+    ) -> Result<Option<EntryView>, SpaceError> {
+        if self.gated() {
+            let agent = self.warrants_actor(agent);
+            if self.read_judgement(&agent, space)?
+                && !self.agent_reads_entry(&agent, space, entry_id)
+            {
+                return Ok(None);
+            }
+        }
         let now = self.now();
-        match self.view_of(space, entry_id, now) {
+        Ok(match self.view_of(space, entry_id, now) {
             Viewed::Ready(view) => Some(view),
             Viewed::Pending | Viewed::Unreadable => None,
+        })
+    }
+
+    /// The candidates of a find or a pending count read as `agent` (SPEC §7.5a, D29h): every one
+    /// in a legacy group or when the agent reads every entry; otherwise those it may read. A
+    /// read (`take` false) by an agent that may read no entry is refused at once, naming what it
+    /// needs; a take's candidates leave out what the agent may not read, and a take with no take
+    /// right in the space fails as before.
+    fn readable_candidates(
+        &mut self,
+        space: &str,
+        agent: Option<&str>,
+        take: bool,
+        candidates: Vec<String>,
+    ) -> Result<Vec<String>, SpaceError> {
+        if !self.gated() {
+            return Ok(candidates);
         }
+        let agent = self.warrants_actor(agent);
+        let filtered = if take {
+            if self.agent_reads_all(&agent, space) {
+                false
+            } else {
+                // The take's own refusal when it has no take right at all (judged coarsely, as
+                // a claim's check judges it before any entry).
+                self.warrants_check_take(&agent, space, "", "take")?;
+                true
+            }
+        } else {
+            self.read_judgement(&agent, space)?
+        };
+        if !filtered {
+            return Ok(candidates);
+        }
+        Ok(candidates
+            .into_iter()
+            .filter(|entry_id| self.agent_reads_entry(&agent, space, entry_id))
+            .collect())
     }
 
     /// The available entries of `space` matching `template` (Java `availableRecords`: live and
@@ -479,11 +536,16 @@ impl Actor {
     /// folded. The schema and the tags are judged before a payload is decoded, and decoding
     /// stops at `limit` matches. An entry whose payload block is still on its way is skipped (and
     /// the block asked for). Opens and pulls the space on first use.
+    ///
+    /// SPEC §7.5a (D29h): on a `closed` space the candidates are read as `agent` (this peer's
+    /// default agent when `None`), a take's (`take`) included ([`Actor::readable_candidates`]).
     pub(crate) fn space_find(
         &mut self,
         space: &str,
         template: &Template,
         limit: usize,
+        agent: Option<&str>,
+        take: bool,
     ) -> Result<Vec<EntryView>, SpaceError> {
         self.space_open(space)?;
         let now = self.now();
@@ -497,6 +559,7 @@ impl Actor {
                 .collect(),
             None => return Ok(Vec::new()),
         };
+        let candidates = self.readable_candidates(space, agent, take, candidates)?;
         let mut found = Vec::new();
         for entry_id in candidates {
             if found.len() >= limit {
@@ -518,6 +581,7 @@ impl Actor {
         &mut self,
         space: &str,
         template: &Template,
+        agent: Option<&str>,
     ) -> Result<usize, SpaceError> {
         self.space_open(space)?;
         let now = self.now();
@@ -531,6 +595,7 @@ impl Actor {
                 .collect(),
             None => return Ok(0),
         };
+        let candidates = self.readable_candidates(space, agent, false, candidates)?;
         Ok(candidates
             .iter()
             .filter(|entry_id| matches!(self.view_of(space, entry_id, now), Viewed::Pending))
@@ -609,6 +674,11 @@ impl Actor {
         let holder = self.actor_id(agent.as_ref());
         if self.refuses(&holder, agent.as_ref()) {
             return Err(PeerError::Revoked(holder).into());
+        }
+        // SPEC §7.5a: a take skips an entry its agent may not take, and fails at once only when
+        // the agent has no take right in the space at all.
+        if !self.warrants_check_take(&holder, space, entry_id, "take")? {
+            return Ok(None);
         }
         let expires_at = now
             .checked_add(lease_millis)
@@ -870,6 +940,8 @@ impl Actor {
         if self.refuses(holder, agent.as_ref()) {
             return Err(PeerError::Revoked(holder.to_owned()).into());
         }
+        // SPEC §7.5a: a completion needs `take` on the entry, judged as a replica judges it.
+        self.warrants_check_take(holder, space, entry_id, "complete")?;
         // A holder this claim displaced completed the entry after this take was judged (SPEC
         // §7.4): this completion acknowledges that one, and the result is not written.
         let outbid = self
@@ -1055,6 +1127,8 @@ impl Actor {
         if self.refuses(&issuer, agent.as_ref()) {
             return Err(PeerError::Revoked(issuer).into());
         }
+        // SPEC §7.5a: a renewal follows the write, so its writer must still be admitted to write.
+        self.warrants_check_renew(&issuer, space, entry_id)?;
         let asked = now
             .checked_add(lease_millis)
             .ok_or_else(|| SpaceError::InvalidLease("the lease overflows".to_owned()))?;
@@ -1592,6 +1666,7 @@ impl Actor {
     /// The collection timer: every open space collects its tombstones.
     pub(super) fn on_collect(&mut self) {
         self.collect_now();
+        self.warrants_tick();
     }
 
     /// Every open space collects its tombstones now; how many entries went.
@@ -1611,6 +1686,7 @@ impl Actor {
             self.on_sweep();
         }
         let mut released = Vec::new();
+        let mut unbound: Vec<(String, String)> = Vec::new();
         let mut gone: HashSet<(String, String)> = HashSet::new();
         let mut count = 0usize;
         for space in spaces {
@@ -1648,6 +1724,12 @@ impl Actor {
             for entry_id in tombstones {
                 if let Some(state) = slot.store.remove(&entry_id) {
                     released.extend(block_of(&state).map(str::to_owned));
+                    if let Some(reference) = record_of(&state)
+                        .and_then(|record| record.get("payloadRef"))
+                        .and_then(Value::as_str)
+                    {
+                        unbound.push((space.clone(), reference.to_owned()));
+                    }
                 }
                 slot.forget_size(&entry_id);
                 slot.fired.remove(&entry_id);
@@ -1667,6 +1749,9 @@ impl Actor {
             });
         }
         self.release_blocks(released);
+        for (space, reference) in unbound {
+            self.unbind_payload(&space, &reference); // SPEC §7.5a (D29d)
+        }
         self.counters.space_collected = self
             .counters
             .space_collected
@@ -1701,11 +1786,16 @@ impl Actor {
     /// Adds a watch of `space` for `template` delivering into `queue`. Opens and pulls the
     /// space on first use. The first watch of a space marks the lapses already past as told, so
     /// a watch hears of what happens from now on.
+    ///
+    /// SPEC §7.5a (D29h): the watch reads as `agent` (this peer's default agent when `None`): on a
+    /// `closed` space its events leave out what that agent may not read (Java's `notify`, which
+    /// judges each event and refuses nothing at registration).
     pub(crate) fn space_watch(
         &mut self,
         space: &str,
         template: Template,
         queue: Arc<WatchQueue>,
+        agent: Option<&str>,
     ) -> Result<(), SpaceError> {
         if self.closed {
             queue.close(CloseReason::PeerClosed);
@@ -1720,6 +1810,7 @@ impl Actor {
         if self.spaces.slot(space).is_none() {
             return Err(PeerError::InvalidArgument(format!("cannot open space {space:?}")).into());
         }
+        let agent = self.warrants_actor(agent);
         self.watchers
             .retain(|watcher| watcher.queue.closed().is_none());
         if self.watchers.len() >= MAX_WATCHERS {
@@ -1742,6 +1833,7 @@ impl Actor {
             space: space.to_owned(),
             template,
             queue,
+            agent,
         });
         // The new watch's lapse, and its space's lapses if it is the first to watch it.
         self.lower_sweep(lapses);
@@ -2037,6 +2129,23 @@ impl Actor {
             Viewed::Unreadable => return,
         };
         let event = SpaceEvent { kind, entry: view };
+        // SPEC §7.5a (D29h): each watch hears only what its agent may read.
+        let mut unread: HashSet<String> = HashSet::new();
+        if self.gated() {
+            let agents: HashSet<String> = self
+                .watchers
+                .iter()
+                .filter(|watcher| watcher.space == space)
+                .map(|watcher| watcher.agent.clone())
+                .collect();
+            for agent in agents {
+                if !self.agent_reads_all(&agent, space)
+                    && !self.agent_reads_entry(&agent, space, entry_id)
+                {
+                    unread.insert(agent);
+                }
+            }
+        }
         let local = self.clock.local_ms();
         self.watchers.retain(|watcher| {
             if watcher.queue.closed().is_some() {
@@ -2049,11 +2158,13 @@ impl Actor {
                 watcher.queue.close(CloseReason::Lapsed);
                 return false;
             }
-            if watcher.template.matches(
-                &event.entry.schema,
-                &event.entry.payload,
-                &event.entry.tags,
-            ) {
+            if !unread.contains(&watcher.agent)
+                && watcher.template.matches(
+                    &event.entry.schema,
+                    &event.entry.payload,
+                    &event.entry.tags,
+                )
+            {
                 watcher.queue.push(event.clone());
             }
             true
@@ -3379,7 +3490,7 @@ mod sweep_tests {
         assert_eq!(actor.sweep_at(), None, "nothing watches: no sweep");
         let queue = WatchQueue::new(64, T0 + 3_600_000);
         actor
-            .space_watch(SPACE, Template::new("T#v1"), Arc::clone(&queue))
+            .space_watch(SPACE, Template::new("T#v1"), Arc::clone(&queue), None)
             .expect("watch");
         let start = Instant::now();
         let entry = actor
@@ -3416,7 +3527,7 @@ mod sweep_tests {
         actor.clock = Arc::new(clock.clone());
         let queue = WatchQueue::new(64, T0 + 3_600_000);
         actor
-            .space_watch(SPACE, Template::new("T#v1"), Arc::clone(&queue))
+            .space_watch(SPACE, Template::new("T#v1"), Arc::clone(&queue), None)
             .expect("watch");
         let start = Instant::now();
         let entry = actor

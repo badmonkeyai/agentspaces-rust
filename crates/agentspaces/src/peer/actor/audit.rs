@@ -71,6 +71,7 @@ use agentspaces_wire::reconcile::{
 use agentspaces_wire::records;
 use agentspaces_wire::serving;
 use agentspaces_wire::trie::AuditTrie;
+use agentspaces_wire::warrants::Serving;
 
 use super::serve::Via;
 use super::{Actor, Budget, FRAME_OVERHEAD, Malformed, bump};
@@ -323,6 +324,28 @@ impl Actor {
         let mut sorted: Vec<&(String, Vec<u8>)> = hashes.iter().collect();
         sorted.sort_by(|a, b| a.0.cmp(&b.0));
         for (stream, theirs) in sorted {
+            if self.gated() {
+                // SPEC §7.5a (D29): a drop box's writer answers its reader's opening by the text
+                // form alone, with its pending entries, whatever audits (the reader opened with
+                // an empty digest's hash); a stream not served to the sender is withheld.
+                match self.serving_to(stream, sender) {
+                    Serving::Full => {}
+                    Serving::Deliver => {
+                        if let Some(space) = stream.strip_prefix(STREAM_SPACE_PREFIX)
+                            && !audit::same_stream(None, Some(&self.drop_box_hash(space)), theirs)
+                        {
+                            want.push(stream.clone());
+                        }
+                        continue;
+                    }
+                    Serving::Collect | Serving::None => {
+                        if self.holds_stream(stream) {
+                            self.withhold("digest", sender, stream);
+                        }
+                        continue;
+                    }
+                }
+            }
             let space = stream
                 .strip_prefix(STREAM_SPACE_PREFIX)
                 .filter(|space| self.spaces.contains(space));
@@ -405,10 +428,18 @@ impl Actor {
         if want.is_empty() || !self.awaits(sender) {
             return; // nobody but the partner of a round this peer opened is answered
         }
-        let digests: Vec<(String, Vec<u8>)> = want
-            .iter()
-            .filter_map(|stream| Some((stream.clone(), self.stream_digest(stream)?)))
-            .collect();
+        let mut digests: Vec<(String, Vec<u8>)> = Vec::new();
+        for stream in want {
+            // SPEC §7.5a (D29): FULL carries this peer's digest, COLLECT the acknowledgements of
+            // the sender's own entries; any other held stream is withheld and counted.
+            match self.digest_for(sender, stream) {
+                Some(digest) => digests.push((stream.clone(), digest)),
+                None if self.gated() && self.holds_stream(stream) => {
+                    self.withhold("want", sender, stream);
+                }
+                None => {}
+            }
+        }
         if digests.is_empty() {
             return;
         }
@@ -450,6 +481,24 @@ impl Actor {
                 .strip_prefix(STREAM_SPACE_PREFIX)
                 .filter(|space| self.spaces.contains(space))
                 .map(str::to_owned);
+            if let Some(space) = space.as_deref()
+                && self.gated()
+            {
+                let serving = self.serving_to(&format!("{STREAM_SPACE_PREFIX}{space}"), sender);
+                if serving != Serving::Full {
+                    // SPEC §7.5a (D29): no node, line or fetch of a stream the sender may not
+                    // read. A drop box's writer that audits answered this peer's opening with its
+                    // root: its own entries are pulled by the text form, with acknowledgements.
+                    let root = answered.iter().any(|node| node.path.is_empty());
+                    if serving == Serving::Collect && root && self.audit.asker.opened(sender, local)
+                    {
+                        fallback.push(stream);
+                    } else {
+                        self.withhold("audit", sender, &stream);
+                    }
+                    continue;
+                }
+            }
             let Some(space) = space else {
                 if !asked.is_empty() {
                     refused.push((stream.clone(), AuditRefusal::RequestWithoutSession));
@@ -549,10 +598,12 @@ impl Actor {
             for stream in &fallback {
                 self.audit_refuse(sender, Some(stream), AuditRefusal::TextFallback);
             }
-            let digests: Vec<(String, Vec<u8>)> = fallback
-                .iter()
-                .filter_map(|stream| Some((stream.clone(), self.stream_digest(stream)?)))
-                .collect();
+            let mut digests: Vec<(String, Vec<u8>)> = Vec::new();
+            for stream in &fallback {
+                if let Some(digest) = self.digest_for(sender, stream) {
+                    digests.push((stream.clone(), digest));
+                }
+            }
             if !digests.is_empty() {
                 self.expect_answer(sender);
                 self.note_budgeted_pull(sender);
@@ -571,7 +622,10 @@ impl Actor {
     /// member.
     fn send_fetches(&mut self, batches: Vec<FetchBatch>) {
         for batch in batches {
-            if !self.partner_audits(&batch.partner) {
+            // SPEC §7.5a (D29): a stream is fetched only from members it is served to in full.
+            if !self.partner_audits(&batch.partner)
+                || (self.gated() && self.serving_to(&batch.stream, &batch.partner) != Serving::Full)
+            {
                 let local = self.local_ms();
                 self.audit.fetch.forget_partner(&batch.partner, local);
                 continue;
@@ -618,6 +672,42 @@ impl Actor {
             .collect();
         streams.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.cmp(b)));
         streams.dedup();
+        // SPEC §7.5a (D29): a held stream not answered to the asker is left out, named nowhere
+        // in the answer (not even in `remainder`), and counted; a drop box answers its reader's
+        // text digest with its own pending entries alone.
+        let mut withheld_here = 0usize;
+        let mut deliver: HashMap<String, Vec<String>> = HashMap::new();
+        if self.gated() {
+            let mut kept = Vec::with_capacity(streams.len());
+            for stream in streams {
+                if !self.holds_stream(stream) {
+                    kept.push(stream);
+                    continue;
+                }
+                let text = texts
+                    .iter()
+                    .find(|(name, _)| name == stream)
+                    .map(|(_, t)| t);
+                match self.serving_to(stream, sender) {
+                    Serving::Full => kept.push(stream),
+                    Serving::Deliver => {
+                        if let (Some(space), Some(text)) =
+                            (stream.strip_prefix(STREAM_SPACE_PREFIX), text)
+                        {
+                            let offers = self.drop_box_offers(space, text);
+                            deliver.insert(stream.to_owned(), offers);
+                        }
+                        kept.push(stream);
+                    }
+                    Serving::Collect | Serving::None => {
+                        let kind = if text.is_some() { "pull" } else { "fetch" };
+                        self.withhold(kind, sender, stream);
+                        withheld_here += 1;
+                    }
+                }
+            }
+            streams = kept;
+        }
         let now = self.now();
         let mut used = PULL_RESP_BASE;
         let mut deltas: Vec<(String, Vec<u8>)> = Vec::new();
@@ -639,7 +729,18 @@ impl Actor {
             {
                 let store = &slot.store;
                 let mut offers: Vec<Offer<'_>> = Vec::new();
-                if let Some(text) = text {
+                if let (Some(ids), Some(_)) = (deliver.get(stream), text) {
+                    for entry_id in ids {
+                        if let Some(state) = store.signed_state(entry_id) {
+                            offers.push(Offer {
+                                entry_id,
+                                state: Some(state),
+                                present: store.state(entry_id).is_some_and(fold::is_present),
+                                claim: None,
+                            });
+                        }
+                    }
+                } else if let Some(text) = text {
                     let lines = serving::digest_lines(text);
                     for (entry_id, joined) in store.states() {
                         let state =
@@ -704,6 +805,9 @@ impl Actor {
         let fetched = digest.ids.is_some();
         if deltas.is_empty() && !(fetched && digest.budget.is_some()) {
             return;
+        }
+        if deltas.is_empty() && remainder.is_empty() && withheld_here > 0 {
+            return; // D29: a fetch of nothing but withheld streams draws no answer at all
         }
         if digest.budget.is_some() {
             bump(&mut self.audit.counters.budgeted_answers);
@@ -871,9 +975,15 @@ impl Actor {
             if *left <= 0 {
                 continue;
             }
-            if audits && stream.starts_with(STREAM_SPACE_PREFIX) {
+            // SPEC §7.5a (D29): never continued toward a member the stream is not pulled from; a
+            // drop box's collector continues by the text form with its acknowledgements.
+            let serving = self.serving_to(stream, sender);
+            if !matches!(serving, Serving::Full | Serving::Collect) {
+                continue;
+            }
+            if serving == Serving::Full && audits && stream.starts_with(STREAM_SPACE_PREFIX) {
                 reopen = true;
-            } else if let Some(digest) = self.stream_digest(stream) {
+            } else if let Some(digest) = self.digest_for(sender, stream) {
                 text.push((stream.clone(), digest));
             }
         }
@@ -927,6 +1037,17 @@ impl Actor {
         let local = self.local_ms();
         let mut hashes = Vec::new();
         for stream in self.served_streams() {
+            // SPEC §7.5a (D29): a stream not served to the partner is left out, and one this
+            // peer collects from it (a drop box) carries the hash of an empty text digest, which
+            // the partner's pending own entries differ from.
+            match self.serving_to(&stream, partner) {
+                Serving::Full => {}
+                Serving::Collect => {
+                    hashes.push((stream, crypto::port().sha256(&[]).to_vec()));
+                    continue;
+                }
+                Serving::Deliver | Serving::None => continue,
+            }
             let hash = match stream.strip_prefix(STREAM_SPACE_PREFIX) {
                 Some(space) => sync_trie(&mut self.audit.tries, &mut self.spaces, space, now)
                     .map(|trie| trie.stream_hash()),
@@ -935,6 +1056,9 @@ impl Actor {
             if let Some(hash) = hash {
                 hashes.push((stream, hash.to_vec()));
             }
+        }
+        if hashes.is_empty() {
+            return true; // nothing served to the partner: nothing to open with
         }
         self.audit.asker.opening(partner, local);
         self.audit.continuations.remove(partner);
@@ -956,6 +1080,11 @@ impl Actor {
         let now = self.now();
         let mut hashes = BTreeMap::new();
         for stream in self.served_streams() {
+            // SPEC §7.5a (D29): a probe's answer names only the streams served FULL to the
+            // prober, and its root is taken over those.
+            if self.gated() && self.serving_to(&stream, partner) != Serving::Full {
+                continue;
+            }
             let hash = match stream.strip_prefix(STREAM_SPACE_PREFIX) {
                 Some(space) if trie => {
                     sync_trie(&mut self.audit.tries, &mut self.spaces, space, now)
@@ -973,17 +1102,23 @@ impl Actor {
     /// The body of a pull of whole streams (empty digests): toward a seed whose current card
     /// carries `wire.ae=2`, under this peer's budget.
     pub(super) fn pull_body(&self, streams: &[&str]) -> Vec<u8> {
+        self.pull_body_of(
+            streams
+                .iter()
+                .map(|stream| ((*stream).to_owned(), Vec::new()))
+                .collect(),
+        )
+    }
+
+    /// The body of a pull naming `digests` (an empty one asks for the whole stream), under this
+    /// peer's budget toward a seed whose current card carries `wire.ae=2`.
+    pub(super) fn pull_body_of(&self, digests: Vec<(String, Vec<u8>)>) -> Vec<u8> {
         let budgeted = self
             .seed_peer
             .as_deref()
             .is_some_and(|seed| self.partner_audits(seed));
         DigestBody {
-            digests: Some(
-                streams
-                    .iter()
-                    .map(|stream| ((*stream).to_owned(), Vec::new()))
-                    .collect(),
-            ),
+            digests: Some(digests),
             budget: budgeted.then_some(self.audit.budget),
             ..DigestBody::default()
         }
