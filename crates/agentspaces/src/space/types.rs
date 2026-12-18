@@ -519,6 +519,19 @@ pub struct SpaceEvent {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum SpaceError {
+    /// A call's worker answered `Refused`: its rule gate refused the result where it would be written (SPEC
+    /// §10.6, refused calls). The take is finished, so the call is not retried.
+    #[error("refused ({kind}): {reason}")]
+    CallRefused {
+        /// The rule unit that refused, or empty for the gate itself.
+        unit: String,
+        /// The key the rule judged.
+        key: String,
+        /// Why: the gate's decision kind (`approval-mismatch`, `rule`, ...).
+        kind: String,
+        /// The gate's reason, for people.
+        reason: String,
+    },
     /// The peer refused the call (closed, a revoked agent, an agent of another peer, a payload
     /// too large, ...). A [`PeerError::Refused`] converts to [`SpaceError::Refused`] instead.
     #[error(transparent)]

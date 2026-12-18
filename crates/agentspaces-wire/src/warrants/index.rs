@@ -27,8 +27,8 @@ use super::permission::{ANY, EVERY_SPACE, OWN, Permission, READ, TAKE, WRITE};
 use super::records::{Instant, RoleBook, RoleGrant};
 use super::{
     BOOK_TYPE, CREDENTIAL_TYPE, GRANT_TYPE, MAX_CHAIN, MAX_DRIFT_MILLIS, PEER_PREFIX, Posture,
-    Role, SPACE, Standing, agent_subject, book_refusal_after, grant_refusal, is_peer_subject,
-    names_signer, peer_of, peer_subject,
+    Role, SPACE, Standing, agent_subject, book_refusal_after, counts_for, grant_refusal,
+    is_peer_subject, names_signer, peer_of, peer_subject, replace_refusal,
 };
 
 /// The most subjects the index holds grants for (AZ-J-10).
@@ -615,14 +615,15 @@ impl WarrantsIndex {
         counted.cloned()
     }
 
-    /// Per subject, the newest grant whose signer has standing and whose signer rules hold.
+    /// Per subject, the grant that counts: each signer's newest allowed grant, folded oldest first,
+    /// each replacing the counted one only when it outranks it (D46, [`replace_refusal`]).
     fn newest_grants(
         &self,
         standing: &BTreeMap<String, SignerStanding>,
     ) -> BTreeMap<String, RoleGrant> {
         let mut out = BTreeMap::new();
         for (subject, by_signer) in &self.grants {
-            let mut best: Option<&RoleGrant> = None;
+            let mut candidates: Vec<&RoleGrant> = Vec::new();
             for (signer, list) in by_signer {
                 let Some(s) = standing.get(signer) else {
                     continue;
@@ -631,13 +632,29 @@ impl WarrantsIndex {
                     .iter()
                     .rev()
                     .find(|g| grant_refusal(g, s.standing).is_none())
-                    && best.is_none_or(|b| RoleGrant::newest_order(g, b).is_gt())
                 {
-                    best = Some(g);
+                    candidates.push(g);
                 }
             }
-            if let Some(best) = best {
-                out.insert(subject.clone(), best.clone());
+            candidates.sort_by(|a, b| RoleGrant::newest_order(a, b));
+            let mut counted: Option<&RoleGrant> = None;
+            for g in candidates {
+                let replaces = match counted {
+                    None => true,
+                    Some(c) => replace_refusal(
+                        standing[&c.issuer].standing,
+                        &c.roles,
+                        standing[&g.issuer].standing,
+                        &g.roles,
+                    )
+                    .is_none(),
+                };
+                if replaces {
+                    counted = Some(g);
+                }
+            }
+            if let Some(counted) = counted {
+                out.insert(subject.clone(), counted.clone());
             }
         }
         out
@@ -862,10 +879,18 @@ impl WarrantsIndex {
     }
 
     fn granted(&self, agent: &str, now_ms: i64) -> BTreeSet<String> {
+        self.granted_for(agent, now_ms, None)
+    }
+
+    /// The roles an agent holds for an act (D65, Java `WarrantsIndex.granted(agent, view, now,
+    /// actMillis)`): of each of its subjects' counted grants, one live on the judge's clock, or
+    /// one that names roles and was live at the act's own time `act_ms` (at most the judge's
+    /// clock; `None` for an act judged as it happens). A revocation counts for no act.
+    fn granted_for(&self, agent: &str, now_ms: i64, act_ms: Option<i64>) -> BTreeSet<String> {
         let mut roles = BTreeSet::new();
         for subject in self.subjects_in_view(agent, now_ms) {
             if let Some(g) = self.view.newest.get(&subject)
-                && g.live_at(now_ms)
+                && counts_for(g, now_ms, act_ms)
             {
                 roles.extend(g.roles.iter().cloned());
             }
@@ -980,6 +1005,27 @@ impl WarrantsIndex {
         tags: &Map,
         now_ms: i64,
     ) -> Decision {
+        self.judge_act(agent, verb, space, kind, own, tags, now_ms, None)
+    }
+
+    /// As [`WarrantsIndex::judge`], for an act stamped at `act_ms` (D65, SPEC §7.5a draft; Java
+    /// `WarrantsIndex.judge(..., nowMillis, actMillis)`): a merged entry's write, renewal or
+    /// completion, or a merged take claim. A grant that names roles and was live at the act's
+    /// time counts for it even after it ended, so what a party did while it held the role still
+    /// merges at a replica that hears it after the party retired; a revocation, a grant that
+    /// names no role, counts for no act ([`counts_for`]). `None` judges the act as it happens.
+    #[allow(clippy::too_many_arguments)]
+    pub fn judge_act(
+        &mut self,
+        agent: &str,
+        verb: &str,
+        space: &str,
+        kind: Option<&str>,
+        own: bool,
+        tags: &Map,
+        now_ms: i64,
+        act_ms: Option<i64>,
+    ) -> Decision {
         self.refresh(now_ms);
         let whose = if own { OWN } else { ANY };
         if self.officer_in_view(agent) {
@@ -990,7 +1036,7 @@ impl WarrantsIndex {
                 officer: true,
             };
         }
-        let granted = self.granted(agent, now_ms);
+        let granted = self.granted_for(agent, now_ms, act_ms);
         let member = !observer_only(&granted);
         let book = self.view.book.as_ref();
         let posture = posture_of(book, space);
@@ -1373,7 +1419,16 @@ impl WarrantsIndex {
                     );
                 }
                 let s = self.standing_in_view(&g.issuer);
-                match grant_refusal(g, s) {
+                // D46: a newer grant that does not outrank the counted one never counts; it
+                // verifies, so no strike
+                let outranked = self.view.newest.get(&g.subject).and_then(|c| {
+                    if RoleGrant::newest_order(g, c).is_gt() {
+                        replace_refusal(self.standing_in_view(&c.issuer), &c.roles, s, &g.roles)
+                    } else {
+                        None
+                    }
+                });
+                match grant_refusal(g, s).or(outranked) {
                     Some(r) => refused(r),
                     None => RecordVerdict {
                         counts: true,

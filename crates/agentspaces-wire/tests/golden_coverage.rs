@@ -153,11 +153,12 @@ const SKIPPED: &[SkipGroup] = &[
     SkipGroup {
         patterns: &[
             "data_query_*",
-            "data_result_cbor",
-            "asset_change_cbor",
+            "data_result_*",
+            "data_card_*",
+            "asset_change_*",
             "asset_invocation*",
         ],
-        what: "connector entries: aspace:cap/data-query records, its canonical hash, asset invocations",
+        what: "connector entries: aspace:cap/data-query records, its canonical hash, data cards, asset changes and invocations",
         phase: "future work: the connector clients",
     },
     SkipGroup {

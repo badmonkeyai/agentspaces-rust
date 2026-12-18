@@ -34,7 +34,9 @@
 //!   withdrawal or a state already held is no privilege. A refusal on evidence that may be late
 //!   is acknowledged in the space's digest and forgotten whenever the warrants move, so
 //!   anti-entropy offers it again; a forged book or grant in `warrants` is dropped unacknowledged
-//!   and counted. Before the book counts every space is `closed` (D27).
+//!   and counted. Before the book counts every space is `closed` (D27). A claim on an entry this
+//!   replica does not hold yet is not judged (D50): it waits, acknowledged, and is judged by the
+//!   entry's real writer when the record arrives, before a completion authenticates against it.
 //! - *The reader's check (D29h).* An agent's local reads of a `closed` space follow the read
 //!   judgement for its own subjects ([`Actor::read_judgement`], [`Actor::agent_reads_entry`]);
 //!   whom the space is served to is [`secrecy`](super::secrecy)'s.
@@ -46,11 +48,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use agentspaces_wire::cbor::{self, Map, Value};
+use agentspaces_wire::hlc::Stamp;
 use agentspaces_wire::records;
 use agentspaces_wire::serving;
 use agentspaces_wire::social;
 use agentspaces_wire::warrants::{
-    self, Offer, PEER_ASKS, RoleGrant, WarrantsIndex, WarrantsRecord,
+    self, Offer, PEER_ASKS, PendingClaims, RoleGrant, WarrantsIndex, WarrantsRecord,
 };
 
 use super::{Actor, founder_of};
@@ -82,6 +85,13 @@ pub(in crate::peer) struct WarrantsState {
     logged: HashMap<(String, String, String), Instant>,
     /// The credential revocations held when the members' delegations were last proved.
     credential_revocations: usize,
+    /// Per space, the claims on entries this replica does not hold yet, waiting for the record to
+    /// be judged by its writer (D50).
+    pending: BTreeMap<String, PendingClaims<Map>>,
+    /// Claims that arrived before their entry and waited (D50).
+    claims_held_pending: u64,
+    /// Waiting claims judged once their entry's record arrived (D50).
+    claims_judged_late: u64,
 }
 
 impl WarrantsState {
@@ -102,7 +112,22 @@ impl WarrantsState {
             refused: BTreeMap::new(),
             logged: HashMap::new(),
             credential_revocations: 0,
+            pending: BTreeMap::new(),
+            claims_held_pending: 0,
+            claims_judged_late: 0,
         }
+    }
+
+    /// Claims that arrived before their entry and waited, and those judged once it came (D50).
+    #[cfg(test)]
+    pub(in crate::peer) fn late_claims(&self) -> (u64, u64) {
+        (self.claims_held_pending, self.claims_judged_late)
+    }
+
+    /// How many entries of `space` have claims waiting for their record (D50).
+    #[cfg(test)]
+    pub(in crate::peer) fn claims_pending(&self, space: &str) -> usize {
+        self.pending.get(space).map_or(0, PendingClaims::len)
     }
 
     /// The index, once bound.
@@ -141,6 +166,10 @@ struct Facts {
     tags: Map,
     /// The payload of a record of a reserved warrants kind, when inline.
     payload: Option<Vec<u8>>,
+    /// The act's own time (D65, Java `EntryFacts.actMillis`): the physical part of its stamp (a
+    /// merged record's `issued`, a renewal's lease stamp, a merged claim's `stamp`), or `None`
+    /// for an act this replica judges as it happens.
+    act_ms: Option<i64>,
 }
 
 impl Facts {
@@ -173,8 +202,27 @@ impl Facts {
                         .map(<[u8]>::to_vec)
                 })
                 .flatten(),
+            act_ms: None,
         }
     }
+
+    /// These facts for an act stamped at `stamp`, an HLC stamp text (D65); an act whose stamp
+    /// does not parse is judged as it happens.
+    fn at(mut self, stamp: Option<&Value>) -> Facts {
+        self.act_ms = Stamp::of(stamp).map(|stamp| stamp.physical);
+        self
+    }
+}
+
+/// The replica's judgement of one inbound claim (Java `mergeClaim`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ClaimJudgement {
+    /// Its holder may take the entry: it folds.
+    Admitted,
+    /// Refused and acknowledged until the warrants move.
+    Refused,
+    /// Its entry is not held yet: it waits for the record (D50).
+    Pending,
 }
 
 /// A refusal: the reason, the explanation, and whether it is a forgery.
@@ -463,7 +511,7 @@ impl Actor {
             }
             Some(facts) => {
                 let own = scope == Scope::Write || facts.owner.as_deref() == Some(agent);
-                let decision = index.judge(
+                let decision = index.judge_act(
                     agent,
                     verb,
                     space,
@@ -471,6 +519,7 @@ impl Actor {
                     own,
                     &facts.tags,
                     now,
+                    facts.act_ms,
                 );
                 if decision.permitted {
                     if decision.officer && scope == Scope::Write {
@@ -621,9 +670,8 @@ impl Actor {
                     let completed =
                         |state: &Map| state.get("completed").and_then(Value::as_bool) == Some(true);
                     if completed(dto) && !completed(local) {
-                        let holder = slot
-                            .store
-                            .claim_of(&entry_id)
+                        let claim = slot.store.claim_of(&entry_id);
+                        let holder = claim
                             .and_then(|claim| claim.get("holder"))
                             .and_then(Value::as_str)
                             .map(str::to_owned);
@@ -633,11 +681,14 @@ impl Actor {
                         let Some(record) = local.get("record").and_then(Value::as_map) else {
                             return true;
                         };
-                        (holder, Scope::Take, Facts::of_record(record))
+                        // D65: a completion is judged at its claim's stamp
+                        let stamp = claim.and_then(|claim| claim.get("stamp"));
+                        (holder, Scope::Take, Facts::of_record(record).at(stamp))
                     } else if completed(dto) || !lease_newer(dto, local) {
                         return true; // held already, or a withdrawal: no privilege
                     } else {
-                        // A renewal: the issuer must still be admitted to write.
+                        // A renewal: the issuer must still be admitted to write, at the
+                        // renewal's lease stamp (D65).
                         let Some(record) =
                             incoming.or_else(|| local.get("record").and_then(Value::as_map))
                         else {
@@ -646,7 +697,12 @@ impl Actor {
                         let Some(issuer) = record.get("issuer").and_then(Value::as_str) else {
                             return true;
                         };
-                        (issuer.to_owned(), Scope::Write, Facts::of_record(record))
+                        let stamp = dto.get("leaseStamp");
+                        (
+                            issuer.to_owned(),
+                            Scope::Write,
+                            Facts::of_record(record).at(stamp),
+                        )
                     }
                 }
                 None => {
@@ -656,7 +712,13 @@ impl Actor {
                     let Some(issuer) = record.get("issuer").and_then(Value::as_str) else {
                         return true;
                     };
-                    (issuer.to_owned(), Scope::Write, Facts::of_record(record))
+                    // D65: a new entry is judged at its record's `issued` stamp
+                    let stamp = record.get("issued");
+                    (
+                        issuer.to_owned(),
+                        Scope::Write,
+                        Facts::of_record(record).at(stamp),
+                    )
                 }
             }
         };
@@ -677,15 +739,19 @@ impl Actor {
     }
 
     /// The replica's check of one inbound claim whose signature verified (Java `mergeClaim`):
-    /// its holder needs `take` on the entry.
+    /// its holder needs `take` on the entry, judged by the record this replica holds or, when it
+    /// holds none yet, by `arriving`, the verified record of the state folding now. With neither,
+    /// the claim is not judged (D50): it waits, acknowledged like other late evidence, and is
+    /// judged by the entry's real writer when the record arrives ([`Actor::warrants_take_pending`]).
     pub(super) fn warrants_admit_claim(
         &mut self,
         space: &str,
         entry_id: &str,
         signed: &Map,
-    ) -> bool {
+        arriving: Option<&Map>,
+    ) -> ClaimJudgement {
         if self.warrants.is_none() {
-            return true;
+            return ClaimJudgement::Admitted;
         }
         let Some(holder) = signed
             .get("claim")
@@ -693,7 +759,7 @@ impl Actor {
             .and_then(Value::as_str)
             .map(str::to_owned)
         else {
-            return true;
+            return ClaimJudgement::Admitted;
         };
         let facts = self
             .spaces
@@ -701,24 +767,113 @@ impl Actor {
             .and_then(|slot| slot.store.state(entry_id))
             .and_then(|state| state.get("record"))
             .and_then(Value::as_map)
-            .map_or(
-                Facts {
-                    kind: None,
-                    owner: None,
-                    tags: Map::new(),
-                    payload: None,
-                },
-                Facts::of_record,
-            );
+            .or(arriving)
+            .map(Facts::of_record)
+            // D65: a merged claim is judged at its own `stamp`
+            .map(|facts| facts.at(signed.get("claim").and_then(|claim| claim.get("stamp"))));
+        let Some(facts) = facts else {
+            // D50: an unknown writer would make the owner's own take look like a take of
+            // another's; the claim waits for the record instead.
+            if let Some(state) = self.warrants.as_mut()
+                && state
+                    .pending
+                    .entry(space.to_owned())
+                    .or_default()
+                    .hold(entry_id, signed.clone())
+            {
+                state.claims_held_pending += 1;
+            }
+            self.acknowledge_refused_claim(space, entry_id, signed);
+            self.warrants_remember(space, serving::claim_line(entry_id, signed));
+            return ClaimJudgement::Pending;
+        };
         match self.warrants_judge(&holder, space, Scope::Take, Some(&facts)) {
-            Ok(()) => true,
+            Ok(()) => ClaimJudgement::Admitted,
             Err(_) => {
                 self.acknowledge_refused_claim(space, entry_id, signed);
                 self.warrants_remember(space, serving::claim_line(entry_id, signed));
                 super::bump(&mut self.counters.warrants_refused);
-                false
+                ClaimJudgement::Refused
             }
         }
+    }
+
+    /// The warrants check of a displaced holder's completion (Java `noteOutbidCompletion`, SPEC
+    /// §7.4 rule two): whether the holder of `displaced`, the claim the completion travelled
+    /// with, may take the entry `record` describes in `space`, judged at that claim's own
+    /// `stamp` (D65). A legacy group admits it. A refusal is counted and logged as any
+    /// judgement's is; the completion is then no evidence, so it is neither noted nor counted.
+    pub(super) fn warrants_admit_displaced_completion(
+        &mut self,
+        space: &str,
+        displaced: &Map,
+        record: &Map,
+    ) -> bool {
+        if self.warrants.is_none() {
+            return true;
+        }
+        let Some(holder) = displaced
+            .get("holder")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            return false;
+        };
+        let facts = Facts::of_record(record).at(displaced.get("stamp"));
+        self.warrants_judge(&holder, space, Scope::Take, Some(&facts))
+            .is_ok()
+    }
+
+    /// D50: the claims that waited for the entry `dto` carries, once its record verifies here and
+    /// this replica does not hold the entry yet; each one's acknowledgement is dropped, so the
+    /// caller folds it judged by the record. Empty when none waits or the record does not verify.
+    pub(super) fn warrants_take_pending(&mut self, space: &str, dto: &Map) -> Vec<Map> {
+        let now = self.now();
+        let Some(record) = dto.get("record").and_then(Value::as_map) else {
+            return Vec::new();
+        };
+        let Some(entry_id) = record.get("entryId").and_then(Value::as_str) else {
+            return Vec::new();
+        };
+        let waits = self
+            .warrants
+            .as_ref()
+            .and_then(|state| state.pending.get(space))
+            .is_some_and(|pending| pending.waits(entry_id));
+        if !waits {
+            return Vec::new();
+        }
+        let Some(slot) = self.spaces.get_mut(space) else {
+            return Vec::new();
+        };
+        let verified = slot.store.state(entry_id).is_none()
+            && record.get("spaceId").and_then(Value::as_str) == Some(slot.space_id.as_str())
+            && dto
+                .get("issuerPublicKey")
+                .and_then(Value::as_bytes)
+                .is_some_and(|key| {
+                    records::verify_record(record, key, dto.get("agentCertificate"), now)
+                });
+        if !verified {
+            return Vec::new();
+        }
+        let Some(state) = self.warrants.as_mut() else {
+            return Vec::new();
+        };
+        let waiting = state
+            .pending
+            .get_mut(space)
+            .map(|pending| pending.take(entry_id))
+            .unwrap_or_default();
+        for signed in &waiting {
+            let line = serving::claim_line(entry_id, signed);
+            slot.store.unacknowledge(&line);
+            if let Some(lines) = state.refused.get_mut(space) {
+                lines.remove(&line);
+            }
+        }
+        state.claims_judged_late += waiting.len() as u64;
+        waiting
     }
 
     /// Remembers a refusal acknowledged in `space`'s digest, to forget when the warrants move.
@@ -754,6 +909,7 @@ impl Actor {
             owner: Some(agent.to_owned()),
             tags: tags.clone(),
             payload: (space == warrants::SPACE).then(|| cbor::encode(payload)),
+            act_ms: None, // judged as it happens
         };
         let result = self.warrants_judge(agent, space, Scope::Write, Some(&facts));
         self.warrants_after();
@@ -979,5 +1135,332 @@ fn lease_newer(incoming: &Map, held: &Map) -> bool {
             _ => false,
         },
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::peer::actor::tests::test_actor;
+    use agentspaces_wire::fold::{FoldOutcome, Refusal};
+    use agentspaces_wire::identity::Identity;
+    use agentspaces_wire::warrants::{Posture, RoleBook};
+
+    /// The founder's book: every space `guarded` (a member takes only its own entries), no roles.
+    fn guarded_index(founder: &Identity, now: i64) -> WarrantsIndex {
+        let group = "zGroup";
+        let mut index = WarrantsIndex::new(group, founder.peer_id());
+        let book = RoleBook::new(
+            group,
+            1,
+            &format!("{now}:0:{}", founder.peer_id()),
+            Posture::Guarded,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            founder.peer_id(),
+            founder.public_raw(),
+            None,
+        )
+        .unwrap()
+        .signed(founder);
+        index.offer_book(&book, now);
+        index
+    }
+
+    /// The signed claim of a take of `entry_id` in `jobs` by `taker`'s default agent.
+    fn take_of(taker: &mut Actor, entry_id: &str) -> Map {
+        let now = taker.now();
+        let holder = taker.identity.agent(DEFAULT_AGENT_NAME);
+        let space_id = taker.spaces.slot("jobs").unwrap().space_id.clone();
+        let stamp = taker.issuer_stamp(&holder, now).unwrap();
+        let claim = records::take_claim(entry_id, &space_id, 1, &stamp, &holder, 0.0, now + 60_000);
+        records::signed_claim(&claim, &taker.identity, None).unwrap()
+    }
+
+    /// D50 (srad/authorization.md §6.8, 2026-12-11): a replica hears two takes of an entry before
+    /// the entry, as an anti-entropy batch after a partition brings them (claims before states).
+    /// Neither is judged while the entry is unknown: both wait, acknowledged. When the record
+    /// arrives each is judged by the entry's real writer: the owner's take of its own entry lands
+    /// in the guarded space, and a stranger's take of the same entry is still refused, counted and
+    /// acknowledged, never counted forged. Before D50 the owner's take was judged as a take of
+    /// another's entry, refused, and acknowledged, so it did not land.
+    #[tokio::test]
+    async fn an_owners_take_heard_before_its_entry_lands_once_the_entry_arrives_and_a_strangers_is_refused()
+     {
+        let founder = Identity::generate().unwrap();
+        let (mut replica, ..) = test_actor();
+        let (mut owner, ..) = test_actor();
+        let (mut stranger, ..) = test_actor();
+        let now = replica.now();
+        let mut state = WarrantsState::new(WarrantsConfig::new());
+        state.bind_for_test(guarded_index(&founder, now));
+        replica.warrants = Some(state);
+        for actor in [&mut replica, &mut owner, &mut stranger] {
+            assert!(actor.spaces.slot("jobs").is_some());
+        }
+        let written = owner
+            .prepare_write(
+                "jobs",
+                "TaskEntry",
+                &Value::from("o's job"),
+                3_600_000,
+                &Map::new(),
+                None,
+            )
+            .unwrap();
+        let entry_id = written.entry_id.clone();
+        let owners = take_of(&mut owner, &entry_id);
+        let strangers = take_of(&mut stranger, &entry_id);
+
+        // the takes come first: neither is judged, both wait, acknowledged
+        for signed in [&strangers, &owners] {
+            assert_eq!(
+                replica.fold_claim("jobs", &entry_id, signed),
+                Some(FoldOutcome::Refused(Refusal::Unadmitted))
+            );
+            assert!(
+                replica
+                    .spaces
+                    .get("jobs")
+                    .unwrap()
+                    .store
+                    .is_acknowledged(&serving::claim_line(&entry_id, signed)),
+                "a waiting take is acknowledged, so partners stop re-offering it"
+            );
+        }
+        let pending = |actor: &Actor| actor.warrants.as_ref().unwrap().claims_pending("jobs");
+        assert_eq!(pending(&replica), 1);
+        assert_eq!(
+            replica.counters.warrants_refused, 0,
+            "a waiting take is no refusal"
+        );
+
+        // the entry arrives: each take is judged by its real writer
+        assert_eq!(
+            replica.fold_state("jobs", &written.state),
+            Some(FoldOutcome::Applied)
+        );
+        let held = replica
+            .spaces
+            .get("jobs")
+            .unwrap()
+            .store
+            .claim_of(&entry_id)
+            .and_then(|claim| claim.get("holder"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        assert_eq!(
+            held,
+            Some(owner.identity.agent(DEFAULT_AGENT_NAME)),
+            "the owner's take landed"
+        );
+        assert_eq!(pending(&replica), 0, "nothing still waits");
+        assert_eq!(replica.warrants.as_ref().unwrap().late_claims(), (2, 2));
+        assert_eq!(
+            replica.counters.warrants_refused, 1,
+            "the stranger's take is refused and counted"
+        );
+        assert_eq!(
+            replica.counters.warrants_forged, 0,
+            "a refused take is no forgery"
+        );
+        let store = &replica.spaces.get("jobs").unwrap().store;
+        assert!(store.is_acknowledged(&serving::claim_line(&entry_id, &strangers)));
+        assert!(!store.is_acknowledged(&serving::claim_line(&entry_id, &owners)));
+    }
+
+    /// A grant from the founder to `subject`, live from `not_before` to `not_after`.
+    fn grant_of(
+        founder: &Identity,
+        subject: &str,
+        roles: &[&str],
+        version: i64,
+        not_before: i64,
+        not_after: i64,
+    ) -> RoleGrant {
+        RoleGrant::new(
+            "zGroup",
+            subject,
+            roles.iter().map(|r| (*r).to_owned()).collect(),
+            1,
+            version,
+            &format!("{}:{version}:{}", not_before.max(0), founder.peer_id()),
+            warrants::Instant::from_millis(not_before),
+            warrants::Instant::from_millis(not_after),
+            founder.peer_id(),
+            founder.public_raw(),
+            None,
+        )
+        .unwrap()
+        .signed(founder)
+    }
+
+    /// D65 (srad/authorization.md, 2026-12-15): `jobs` is `closed` and a `writer` writes and
+    /// takes in it. The founder ends the owner's `writer` grant at `end` by writing it again with
+    /// `notAfter` = `end`. A replica that hears the owner's work only after `end` still merges
+    /// the entries and the take stamped before `end`, judged at the record's `issued` and the
+    /// claim's `stamp`, and refuses those stamped after it. A revocation (a grant that names no
+    /// role) then counts for no act: an entry stamped while the grant was live is refused too.
+    #[tokio::test]
+    async fn an_ended_grant_counts_for_acts_stamped_before_its_end_and_a_revocation_for_none() {
+        use crate::clock::ManualClock;
+        use agentspaces_wire::warrants::{CustomRole, Permission, SpaceRule};
+        use std::sync::Arc;
+
+        const T0: i64 = 1_900_000_000_000;
+        const HOUR: i64 = 3_600_000;
+        const DAY: i64 = 24 * HOUR;
+        let founder = Identity::generate().unwrap();
+        let (mut replica, ..) = test_actor();
+        let (mut owner, ..) = test_actor();
+        let replica_clock = ManualClock::new(T0 + 4 * HOUR);
+        replica.clock = Arc::new(replica_clock.clone());
+        let owner_clock = ManualClock::new(T0 + HOUR);
+        owner.clock = Arc::new(owner_clock.clone());
+        for actor in [&mut replica, &mut owner] {
+            assert!(actor.spaces.slot("jobs").is_some());
+        }
+
+        let book = RoleBook::new(
+            "zGroup",
+            1,
+            &format!("{T0}:0:{}", founder.peer_id()),
+            Posture::Closed,
+            Vec::new(),
+            vec![(
+                "writer".to_owned(),
+                CustomRole::new(
+                    "Writes and takes jobs",
+                    vec![
+                        Permission::parse("write jobs").unwrap(),
+                        Permission::parse("take jobs any").unwrap(),
+                    ],
+                )
+                .unwrap(),
+            )],
+            vec![(
+                "jobs".to_owned(),
+                SpaceRule::new(Posture::Closed, None).unwrap(),
+            )],
+            None,
+            founder.peer_id(),
+            founder.public_raw(),
+            None,
+        )
+        .unwrap()
+        .signed(&founder);
+        let subject = warrants::peer_subject(owner.identity.peer_id());
+        let end = T0 + 2 * HOUR;
+        let mut index = WarrantsIndex::new("zGroup", founder.peer_id());
+        index.offer_book(&book, T0);
+        index.offer_grant(
+            &grant_of(&founder, &subject, &["writer"], 1, T0 - DAY, T0 + 6 * DAY),
+            T0,
+            true,
+        );
+        // GroupWarrants.end: the same roles again, from 30 days before the end until the end
+        index.offer_grant(
+            &grant_of(
+                &founder,
+                &subject,
+                &["writer"],
+                2,
+                end - warrants::MAX_GRANT_LIFETIME_MILLIS,
+                end,
+            ),
+            T0,
+            true,
+        );
+        let mut state = WarrantsState::new(WarrantsConfig::new());
+        state.bind_for_test(index);
+        replica.warrants = Some(state);
+
+        // a take held for a day, so it is still live when the replica hears it
+        let take = |taker: &mut Actor, entry_id: &str| {
+            let now = taker.now();
+            let holder = taker.identity.agent(DEFAULT_AGENT_NAME);
+            let space_id = taker.spaces.slot("jobs").unwrap().space_id.clone();
+            let stamp = taker.issuer_stamp(&holder, now).unwrap();
+            let claim =
+                records::take_claim(entry_id, &space_id, 1, &stamp, &holder, 0.0, now + DAY);
+            records::signed_claim(&claim, &taker.identity, None).unwrap()
+        };
+        let write = |owner: &mut Actor, what: &str| {
+            owner
+                .prepare_write(
+                    "jobs",
+                    "TaskEntry",
+                    &Value::from(what),
+                    DAY,
+                    &Map::new(),
+                    None,
+                )
+                .unwrap()
+        };
+        // stamped while the owner held the role
+        let before = write(&mut owner, "before the end");
+        let held = write(&mut owner, "taken before the end");
+        let later = write(&mut owner, "judged after a revocation");
+        let take_before = take(&mut owner, &held.entry_id);
+        // stamped after the grant ended
+        owner_clock.set(T0 + 3 * HOUR);
+        let after = write(&mut owner, "after the end");
+        let take_after = take(&mut owner, &before.entry_id);
+
+        let refused = |replica: &Actor| replica.counters.warrants_refused;
+        assert_eq!(
+            replica.fold_state("jobs", &before.state),
+            Some(FoldOutcome::Applied),
+            "an entry written before the end merges after it"
+        );
+        assert_eq!(
+            replica.fold_state("jobs", &held.state),
+            Some(FoldOutcome::Applied)
+        );
+        assert_eq!(
+            replica.fold_claim("jobs", &held.entry_id, &take_before),
+            Some(FoldOutcome::Applied),
+            "a take stamped before the end merges after it"
+        );
+        assert_eq!(refused(&replica), 0);
+        assert_eq!(
+            replica.fold_state("jobs", &after.state),
+            Some(FoldOutcome::Refused(Refusal::Unadmitted)),
+            "an entry stamped after the end is refused"
+        );
+        assert_eq!(
+            replica.fold_claim("jobs", &before.entry_id, &take_after),
+            Some(FoldOutcome::Refused(Refusal::Unadmitted)),
+            "a take stamped after the end is refused"
+        );
+        assert_eq!(refused(&replica), 2);
+        assert_eq!(
+            replica.counters.warrants_forged, 0,
+            "late evidence, no forgery"
+        );
+
+        // a revocation counts for no act, whenever stamped
+        let now = replica.now();
+        let index = replica.warrants.as_mut().unwrap().index_mut().unwrap();
+        index.offer_grant(
+            &grant_of(
+                &founder,
+                &subject,
+                &[],
+                3,
+                T0 + 3 * HOUR,
+                T0 + 3 * HOUR + DAY,
+            ),
+            now,
+            true,
+        );
+        assert_eq!(
+            replica.fold_state("jobs", &later.state),
+            Some(FoldOutcome::Refused(Refusal::Unadmitted)),
+            "after a revocation an entry stamped while the grant was live is refused"
+        );
+        assert_eq!(refused(&replica), 3);
     }
 }

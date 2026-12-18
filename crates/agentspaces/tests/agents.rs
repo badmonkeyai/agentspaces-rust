@@ -1192,6 +1192,80 @@ async fn a_workers_answer_carries_its_inputs_reply_tag() {
     bound.stop(Duration::from_secs(5)).await;
 }
 
+/// SPEC §10.6, refused calls: a worker whose rule gate refused its result answers `Refused` under the
+/// call's reply tag (the binder copies it); the invoker fails at once with `SpaceError::CallRefused`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_call_fails_at_once_with_the_refusal() {
+    let net = Net::new();
+    let (worker, _) = net.member().await;
+    let (caller, _) = net.member().await;
+    let bound = worker
+        .agent("researcher")
+        .settle(SETTLE)
+        .take(SPACE, lease("30s"), |_task: Task, _ctx: TakeContext| async move {
+            Ok(Reply::value(
+                agentspaces::remote::REFUSED_SCHEMA,
+                cbor_map! { "v" => 1, "unit" => "r1", "key" => "storm", "kind" => "approval-mismatch",
+                            "reason" => "the approval was for another entry" },
+            ))
+        })
+        .action("research")
+        .produces::<Report>()
+        .bind()
+        .await
+        .expect("bind");
+    let remote = RemoteActions::new(&caller);
+    eventually("the action", || async {
+        !remote.consuming(Task::SCHEMA).await.is_empty()
+    })
+    .await;
+    let action = remote.consuming(Task::SCHEMA).await.into_iter().next().expect("an action");
+    let started = std::time::Instant::now();
+    let outcome = remote
+        .invoke(&action, cbor_map! { "topic" => "storm", "priority" => 1 }, Duration::from_secs(20))
+        .await;
+    match outcome {
+        Err(agentspaces::space::SpaceError::CallRefused { kind, unit, .. }) => {
+            assert_eq!(kind, "approval-mismatch");
+            assert_eq!(unit, "r1");
+        }
+        other => panic!("expected CallRefused, got {other:?}"),
+    }
+    assert!(started.elapsed() < Duration::from_secs(15), "failed at once, not at the 20 s timeout");
+    bound.stop(Duration::from_secs(5)).await;
+}
+
+/// SPEC §10.6 step tags (srad/springai-callback-updates.md SCU-S-10): a worker's answer also carries its
+/// input's `aspace.correlation` and `aspace.input`, so a resumed caller finds an earlier attempt's answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_workers_answer_carries_its_inputs_step_tags() {
+    let net = Net::new();
+    let (worker, _) = net.member().await;
+    let (writer, _) = net.member().await;
+    let bound = worker
+        .agent("researcher")
+        .settle(SETTLE)
+        .take(SPACE, lease("30s"), |task: Task, _ctx: TakeContext| async move {
+            Ok(Reply::from(report(&task.topic, "plain")))
+        })
+        .produces::<Report>()
+        .bind()
+        .await
+        .expect("bind");
+    let tasks = writer.space(SPACE);
+    let mut step = Map::new();
+    step.insert(REPLY_TAG, "call-7".to_owned());
+    step.insert("aspace.correlation", "desk:e-1/desk/research/1".to_owned());
+    step.insert("aspace.input", "abc123".to_owned());
+    tasks.write(&task("stepped"), Lease::DEFAULT_WRITE, step).await.expect("write");
+    eventually("the report", || async { !reports(&tasks).await.is_empty() }).await;
+    let answer = reports(&tasks).await.into_iter().next().expect("a report");
+    assert_eq!(answer.view().tag(REPLY_TAG), Some("call-7"));
+    assert_eq!(answer.view().tag("aspace.correlation"), Some("desk:e-1/desk/research/1"));
+    assert_eq!(answer.view().tag("aspace.input"), Some("abc123"));
+    bound.stop(Duration::from_secs(5)).await;
+}
+
 /// At the timeout an invocation answers nothing and the input stays written and leased (held by
 /// the slow worker, not cancelled).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

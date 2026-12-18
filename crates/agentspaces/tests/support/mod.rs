@@ -917,6 +917,8 @@ pub struct LossyDialer {
     outbound: bool,
     dropping: Arc<AtomicBool>,
     dropped: Arc<AtomicUsize>,
+    /// Woken at each drop, for [`LossyDialer::wait_dropped`].
+    drop_seen: Arc<tokio::sync::Notify>,
 }
 
 impl LossyDialer {
@@ -928,6 +930,7 @@ impl LossyDialer {
             outbound: false,
             dropping: Arc::new(AtomicBool::new(false)),
             dropped: Arc::new(AtomicUsize::new(0)),
+            drop_seen: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -947,6 +950,29 @@ impl LossyDialer {
     /// The rumors dropped so far.
     pub fn dropped(&self) -> usize {
         self.dropped.load(Ordering::SeqCst)
+    }
+
+    /// Waits, woken by each drop rather than by a timer, until `count` rumors were dropped;
+    /// `false` when `limit` passed first.
+    pub async fn wait_dropped(&self, count: usize, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        loop {
+            let seen = self.drop_seen.notified();
+            tokio::pin!(seen);
+            seen.as_mut().enable();
+            if self.dropped() >= count {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, seen).await.is_err() {
+                return self.dropped() >= count;
+            }
+        }
+    }
+
+    /// Counts a dropped rumor and wakes [`LossyDialer::wait_dropped`].
+    fn count_drop(&self) {
+        self.dropped.fetch_add(1, Ordering::SeqCst);
+        self.drop_seen.notify_waiters();
     }
 
     /// Whether `frame` (from the far end) is a rumor to drop now.
@@ -1003,7 +1029,7 @@ impl Dialer for LossyDialer {
             tokio::spawn(async move {
                 while let Some(frame) = middle_rx.recv().await {
                     if lossy.outbound && lossy.drops(&frame, None) {
-                        lossy.dropped.fetch_add(1, Ordering::SeqCst);
+                        lossy.count_drop();
                         continue;
                     }
                     if far_tx.send(frame).await.is_err() {
@@ -1017,7 +1043,7 @@ impl Dialer for LossyDialer {
             tokio::spawn(async move {
                 while let Some(frame) = far_rx.recv().await {
                     if !lossy.outbound && lossy.drops(&frame, attested.as_deref()) {
-                        lossy.dropped.fetch_add(1, Ordering::SeqCst);
+                        lossy.count_drop();
                         continue;
                     }
                     if middle_tx.send(frame).await.is_err() {

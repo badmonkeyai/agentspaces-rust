@@ -460,6 +460,51 @@ fn a_grant_lives_from_not_before_less_the_drift_until_not_after_exactly() {
     );
 }
 
+/// D65 (2026-12-15): a grant ended by writing it again with `notAfter` at the end counts for an
+/// act stamped before the end and not for one stamped after it, nor for an act judged as it
+/// happens; a revocation, a grant that names no role, counts for no act whenever stamped.
+#[test]
+fn an_ended_grant_counts_for_acts_before_its_end_and_a_revocation_for_none() {
+    let f = founder();
+    let w = member("w");
+    let mut index = index();
+    index.offer_book(&book(&f, 1, &[], None), T0);
+    index.offer_grant(&grant(&f, &peer(&w), &["worker"], 1), T0, true);
+    let end = T0 + DAY;
+    // GroupWarrants.end: the same roles again, from the longest span before the end until it
+    let lifetime = warrants::MAX_GRANT_LIFETIME_MILLIS;
+    index.offer_grant(
+        &grant_at(&f, &peer(&w), &["worker"], 2, end - lifetime, lifetime),
+        T0,
+        true,
+    );
+    let now = end + DAY;
+    let take = |index: &mut WarrantsIndex, act: Option<i64>| {
+        index.judge_act(&agent(&w), "take", "jobs", None, false, &none(), now, act)
+    };
+    assert!(
+        take(&mut index, Some(end - 1)).permitted,
+        "an act stamped before the end"
+    );
+    let after = take(&mut index, Some(end));
+    assert!(!after.permitted, "an act stamped at the end or after it");
+    assert_eq!(after.reason.as_deref(), Some("expired"));
+    assert!(
+        !take(&mut index, None).permitted,
+        "an act judged as it happens"
+    );
+    assert!(
+        !index
+            .judge(&agent(&w), "take", "jobs", None, false, &none(), now)
+            .permitted,
+        "judge is judge_act with no act time"
+    );
+    // a revocation counts for no act, whenever stamped
+    index.offer_grant(&grant_at(&f, &peer(&w), &[], 3, end, DAY), now, true);
+    assert!(!take(&mut index, Some(end - 1)).permitted);
+    assert!(!take(&mut index, Some(end + 1)).permitted);
+}
+
 #[test]
 fn a_delegation_counts_while_live_and_signed_by_the_founder_or_a_trusted_key() {
     let f = founder();
@@ -940,4 +985,43 @@ fn attach_needs_read_or_write_once_the_book_counts_and_reads_are_judged_per_agen
         warrants::SPACE,
         NOW
     ));
+}
+
+/// D46 (outrank to replace, authorization audit AZ6-01): a steward's newer grant for the officer's
+/// subject, or for a subject the founder granted, never counts and is refused as `outranked`,
+/// without a strike; the officer keeps `officer` and its standing.
+#[test]
+fn a_steward_cannot_demote_an_officer_d46() {
+    let f = founder();
+    let (o, st, m) = (member("officer"), member("steward"), member("m"));
+    let mut index = index();
+    index.offer_book(&book(&f, 1, &[&o], None), NOW);
+    index.offer_grant(&grant(&f, &peer(&o), &["officer"], 1), NOW, true);
+    index.offer_grant(&grant(&o, &peer(&st), &["steward"], 1), NOW, true);
+    index.offer_grant(&grant(&f, &peer(&m), &["worker"], 1), NOW, true);
+    for g in [
+        grant(&st, &peer(&o), &["member"], 1 << 40),
+        grant(&st, &peer(&m), &[], 2),
+    ] {
+        let verdict = index.judge_record(
+            Some(&WarrantsRecord::Grant(g.clone())),
+            &st.agent("rust"),
+            NOW,
+        );
+        assert!(!verdict.counts);
+        assert_eq!(verdict.reason.as_deref(), Some("outranked"));
+        assert!(!verdict.strikes);
+        index.offer_grant(&g, NOW, true);
+    }
+    assert!(
+        index.is_officer(&agent(&o), NOW),
+        "PREVENTED: the officer keeps officer"
+    );
+    assert_eq!(index.standing(o.peer_id(), NOW), Standing::Officer);
+    assert_eq!(index.grant(&peer(&m), NOW).unwrap().roles, ["worker"]);
+    // an officer replaces a steward's grant
+    let x = member("x");
+    index.offer_grant(&grant(&st, &peer(&x), &["worker"], 1), NOW, true);
+    index.offer_grant(&grant(&o, &peer(&x), &[], 2), NOW, true);
+    assert!(index.grant(&peer(&x), NOW).unwrap().roles.is_empty());
 }

@@ -455,6 +455,33 @@ impl Peer {
             .unwrap_or_default()
     }
 
+    /// A space's whole state, for a durable copy (srad/durable-spaces.md section 3.1; Java
+    /// `ReplicatedSpace.exportState`): the sync delta an empty replica would pull, every held
+    /// entry's signed state and every live claim. `None` when the peer does not hold the space.
+    pub async fn export_space(&self, space: &str) -> Option<Vec<u8>> {
+        let space = space.to_owned();
+        self.call(move |actor| actor.export_space(&space))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Merges a state [`Peer::export_space`] wrote (Java `ReplicatedSpace.importState`), as
+    /// a delta from a member: every signature and claim is checked, a changed entry is refused and
+    /// the others kept, an entry whose lease ended meanwhile is not taken. Opens the space first
+    /// when the peer does not hold it yet. Answers how many claims and states changed the store,
+    /// or `None` when the space cannot open or the bytes do not decode.
+    pub async fn import_space(&self, space: &str, state: Vec<u8>) -> Option<usize> {
+        let space = space.to_owned();
+        self.call(move |actor| {
+            actor.space_open(&space).ok()?;
+            actor.import_space(&space, &state)
+        })
+            .await
+            .ok()
+            .flatten()
+    }
+
     /// What the peer has counted.
     pub async fn counters(&self) -> PeerCounters {
         self.call(|actor| actor.counters())

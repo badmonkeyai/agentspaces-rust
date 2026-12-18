@@ -130,6 +130,9 @@ pub(super) struct SeedWatch {
     /// Whether the `PING` waiting is a wake's: its verdict fails over at once, however young the
     /// link on the monotonic clock (the wake already started the redial table over).
     pub(super) woke: bool,
+    /// A redial is up and its seed has not yet been sent this peer's stream hashes (dial-only;
+    /// srad/durable-spaces.md section 3.5). Not forgotten by [`SeedWatch::reset`].
+    pub(super) probe_hashes: bool,
 }
 
 impl SeedWatch {
@@ -205,6 +208,34 @@ impl Actor {
                 .asked
                 .is_some_and(|asked| link.heard.at() < asked)
         })
+    }
+
+    /// After a redial, the first frame the seed addresses to this dial-only peer is answered by
+    /// one `PING` carrying this peer's stream hashes (srad/durable-spaces.md section 3.5, DS-09):
+    /// the seed's introduction of this peer went out first on the same link, and a seed whose
+    /// rounds have backed off starts a targeted round with a prober whose hashes differ, so it
+    /// pulls what this peer held while it was away rather than waiting for its random partner.
+    pub(super) fn probe_seed_after_reconnect(&mut self, sender: &str) {
+        if !self.seed_watch.probe_hashes
+            || self.hub.listening
+            || self.link.is_none()
+            || self.seed_peer.as_deref() != Some(sender)
+        {
+            return;
+        }
+        self.seed_watch.probe_hashes = false;
+        let Some(nonce) = random_nonce() else {
+            return;
+        };
+        let hashes = self.stream_hashes_for(sender);
+        if hashes.is_empty() {
+            return;
+        }
+        let bound = self.hub.settings.probe_streams;
+        let body = bodies::ping_body_with(nonce, &bodies::ProbeHashes::of(hashes, bound));
+        if self.send(KIND_PING, &body, Some(sender)).is_ok() {
+            bump(&mut self.counters.reconnect_probes);
+        }
     }
 
     /// Asks the seed whether it still reads the link: one `PING`, addressed to the seed once it is
@@ -1073,6 +1104,77 @@ mod tests {
         assert!(actor.link.is_none(), "silent again: left");
         assert_eq!(actor.counters.links_silent, 1);
         drop(raw);
+    }
+
+    /// DS-09 (srad/durable-spaces.md section 3.5): after a redial, the first frame the seed
+    /// addresses to a dial-only peer draws one PING carrying the peer's stream hashes, so a seed
+    /// that lost what the peer holds pulls it; later frames draw none, and a first link none.
+    #[tokio::test(start_paused = true)]
+    async fn a_redialed_dial_only_peer_sends_its_seed_its_hashes_once() {
+        let (mut actor, mut theirs, _events, mut inbound) = linked();
+        let seed = Identity::generate().expect("identity");
+        actor.space_open("tasks").expect("open");
+        actor
+            .write_entry(
+                "tasks",
+                "T#v1",
+                &Value::from("work"),
+                120_000,
+                &Map::new(),
+                None,
+            )
+            .expect("write");
+        sent(&mut theirs).await;
+        let first = seed_says(
+            &mut actor,
+            &mut theirs,
+            &mut inbound,
+            &seed,
+            KIND_PING,
+            &bodies::ping_body(1),
+        )
+        .await;
+        assert_eq!(pings(&first), 0, "a first link sends no hashes: {first:?}");
+        assert_eq!(actor.counters.reconnect_probes, 0);
+
+        // As `on_dialed` marks a redial's link.
+        actor.seed_watch.probe_hashes = true;
+        let frames = seed_says(
+            &mut actor,
+            &mut theirs,
+            &mut inbound,
+            &seed,
+            KIND_PING,
+            &bodies::ping_body(2),
+        )
+        .await;
+        let probe = frames
+            .iter()
+            .find(|(kind, ..)| kind == KIND_PING)
+            .expect("the hashes go to the seed");
+        assert_eq!(probe.1.as_deref(), Some(seed.peer_id()), "addressed to the seed");
+        let map = bodies::decode_body(KIND_PING, &probe.2).expect("a ping body");
+        let hashes = bodies::probe_hashes(&map).expect("well formed");
+        assert!(
+            hashes
+                .hashes
+                .as_ref()
+                .is_some_and(|streams| streams.contains_key("space:tasks")),
+            "{hashes:?}"
+        );
+        assert_eq!(actor.counters.reconnect_probes, 1);
+
+        let again = seed_says(
+            &mut actor,
+            &mut theirs,
+            &mut inbound,
+            &seed,
+            KIND_PING,
+            &bodies::ping_body(3),
+        )
+        .await;
+        assert_eq!(pings(&again), 0, "once per redial");
+        assert_eq!(actor.counters.reconnect_probes, 1);
     }
 
     /// A dial-only peer that holds no displaced claim or completion answers only its seed's own

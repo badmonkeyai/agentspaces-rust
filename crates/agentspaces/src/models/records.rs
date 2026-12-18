@@ -525,6 +525,9 @@ pub struct ModelRequest {
     /// The caller, for attribution.
     #[serde(deserialize_with = "nullable")]
     pub requester: String,
+    /// The caller's run the call is made in (`<agent>:<entry id>`), for attribution; empty when none.
+    #[serde(deserialize_with = "nullable")]
+    pub run: String,
 }
 
 /// A model's answer (Java `ModelResponse`): the server completes the request's take with it.

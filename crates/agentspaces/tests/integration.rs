@@ -28,6 +28,7 @@ mod content_due;
 mod content_trees;
 mod derive;
 mod dial_rounds;
+mod durable_spaces;
 mod entries;
 mod fleet_yaml;
 mod interop_agents;

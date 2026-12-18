@@ -95,6 +95,92 @@ fn every_permission_text_parses_to_its_canonical_text_and_cbor() {
     }
 }
 
+/// D46 (2026-12-10, outrank to replace): a newer grant replaces the counted one only when its
+/// signer stands at least as high and may grant every role either grant names.
+#[test]
+fn every_replace_case_replaces_or_is_outranked_as_it_says() {
+    let mut cases = 0;
+    let mut verdicts = std::collections::BTreeSet::new();
+    let roles = |v: &serde_json::Value| -> Vec<String> {
+        v.as_array()
+            .expect("roles")
+            .iter()
+            .map(|r| r.as_str().unwrap().to_owned())
+            .collect()
+    };
+    for case in golden()["warrants_cases"].as_array().expect("cases") {
+        if case["record"] != "replace" {
+            continue;
+        }
+        cases += 1;
+        let older = Standing::parse(case["olderSigner"].as_str().unwrap()).expect("a standing");
+        let newer = Standing::parse(case["newerSigner"].as_str().unwrap()).expect("a standing");
+        let got = if warrants::replace_refusal(
+            older,
+            &roles(&case["olderRoles"]),
+            newer,
+            &roles(&case["newerRoles"]),
+        )
+        .is_none()
+        {
+            "replaces"
+        } else {
+            "outranked"
+        };
+        assert_eq!(
+            got,
+            case["verdict"].as_str().unwrap(),
+            "{}",
+            case["why"].as_str().unwrap_or_default()
+        );
+        verdicts.insert(got);
+    }
+    assert_eq!(cases, 10);
+    assert_eq!(verdicts.len(), 2);
+}
+
+/// D65 (2026-12-15): whether a counted grant counts for an act, judged at the act's own time
+/// (`warrants::counts_for`, Java `WarrantRules.countsFor`): an ended grant that names roles for an
+/// act stamped while it was live, a revocation for no act, a live grant for any act, and an act
+/// with no stamp of its own on the judge's clock alone.
+#[test]
+fn every_act_case_counts_the_grant_by_the_acts_own_time() {
+    let millis = |v: &serde_json::Value| {
+        agentspaces_wire::time::parse_instant_millis(v.as_str().expect("an instant"))
+            .expect("a canonical instant")
+    };
+    let mut cases = 0;
+    let mut verdicts = std::collections::BTreeSet::new();
+    for case in golden()["warrants_cases"].as_array().expect("cases") {
+        if case["record"] != "act" {
+            continue;
+        }
+        cases += 1;
+        let name = case["vector"].as_str().expect("vector");
+        assert!(VECTORS.contains(&name), "{name} is a warrants vector");
+        let grant = RoleGrant::read(&hex(name)).expect("a grant");
+        let act = case.get("act").filter(|act| !act.is_null()).map(millis);
+        let got = if warrants::counts_for(&grant, millis(&case["now"]), act) {
+            "counts"
+        } else {
+            "not-counted"
+        };
+        assert_eq!(
+            got,
+            case["verdict"].as_str().unwrap(),
+            "{name}: {}",
+            case["why"].as_str().unwrap_or_default()
+        );
+        verdicts.insert(got);
+    }
+    assert_eq!(cases, 5);
+    assert_eq!(
+        verdicts.len(),
+        2,
+        "counts and not-counted are both exercised"
+    );
+}
+
 /// D36 (2026-12-10): a kind covers a schema name it equals or whose tail after `.`, `$` or `/` it
 /// names; a refusal names the schema name by its last tail, else its full name, else no kind.
 #[test]
@@ -157,8 +243,8 @@ fn every_record_vector_reads_as_its_case_says() {
     let founders = RoleBook::read(&hex("warrants_role_book_cbor")).expect("the founder's book");
     let mut verdicts = Vec::new();
     for case in golden()["warrants_cases"].as_array().expect("cases") {
-        if case["record"] == "kind" {
-            continue; // D36: every_kind_case_covers_and_names_as_it_says
+        if case["record"] == "kind" || case["record"] == "replace" || case["record"] == "act" {
+            continue; // D36, D46 and D65 cases have their own tests
         }
         let name = case["vector"].as_str().expect("vector");
         assert!(VECTORS.contains(&name), "{name} is a warrants vector");

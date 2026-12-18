@@ -109,6 +109,31 @@ pub const MAX_CARD_TEXT: usize = 500;
 /// The tag that addresses a result to one call: a worker that copies it answers only that call.
 pub const REPLY_TAG: &str = "aspace.reply";
 
+/// The tag naming a call's step (`<run>/<path>/<attempt>`), which a worker carries onto its answer so a resumed
+/// caller finds an earlier attempt's answer (SPEC §10.6; srad/springai-callback-updates.md SCU-S-10).
+pub const CORRELATION_TAG: &str = "aspace.correlation";
+
+/// The tag carrying the SHA-256 of a call's input, which a worker carries onto its answer.
+pub const INPUT_TAG: &str = "aspace.input";
+
+/// The input tags a worker carries onto its answer, unless the handler set them.
+pub const CARRIED_TAGS: [&str; 3] = [REPLY_TAG, CORRELATION_TAG, INPUT_TAG];
+
+/// The schema of a worker's answer to a call whose result its rule gate refused (Java
+/// `ai.badmonkey.agentspaces.agent.remote.Refused`; SPEC §10.6, refused calls).
+pub const REFUSED_SCHEMA: &str = "ai.badmonkey.agentspaces.agent.remote.Refused#v1";
+
+/// A `Refused` answer as the call's error.
+fn call_refused(entry: &EntryView) -> SpaceError {
+    let text = |key: &str| entry.payload().get(key).and_then(Value::as_str).unwrap_or("").to_owned();
+    SpaceError::CallRefused {
+        unit: text("unit"),
+        key: text("key"),
+        kind: text("kind"),
+        reason: text("reason"),
+    }
+}
+
 /// The tag naming the calling peer: a served Spring AI Agent takes cancels and answers for the run
 /// only from that peer or from its own replicas.
 pub const CALLER_PEER_TAG: &str = "aspace.caller-peer";
@@ -640,6 +665,8 @@ impl RemoteActions {
             .collect();
         // The watch starts before the write, so no result can slip between them.
         let mut events = results.watch(&template).await?;
+        // A refusal under this call's reply tag ends the call at once (SPEC §10.6, refused calls).
+        let mut refusals = results.watch(&Template::new(REFUSED_SCHEMA.to_owned())).await?;
         let reply = agentspaces_wire::crypto::port()
             .random_bytes(16)
             .map(|bytes| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
@@ -686,6 +713,15 @@ impl RemoteActions {
                     };
                     if event.kind == EventKind::Written && answers(&event.entry) {
                         return Ok(found(Some(event.entry)));
+                    }
+                }
+                refusal = refusals.next() => {
+                    if let Some(refusal) = refusal
+                        && refusal.kind == EventKind::Written
+                        && !reply.is_empty()
+                        && refusal.entry.tag(REPLY_TAG) == Some(reply.as_str())
+                    {
+                        return Err(call_refused(&refusal.entry));
                     }
                 }
                 _ = backstop.tick() => {

@@ -161,7 +161,7 @@ pub(super) const LATE_WAKE: Duration = Duration::from_secs(30);
 /// (5.5 s), as every client.
 const VIEW_REPROBE_WAIT: Duration = Duration::from_millis(11_250);
 /// Java's default probe period (`GroupMembership.Config.defaults().probeInterval`), and how far a
-/// quiet group stretches it (`GroupMembership.MAX_QUIET_STRETCH`, a factor of 4).
+/// quiet group stretches it by default (`GroupMembership.DEFAULT_QUIET_STRETCH`, two doublings: a factor of 4).
 const PROBE_INTERVAL: Duration = Duration::from_secs(1);
 const QUIET_STRETCH: u32 = 4;
 /// An upper bound on what a signed frame adds to its body: the envelope's other fields (group,
@@ -1391,6 +1391,7 @@ impl Actor {
         self.redial = None;
         bump(&mut self.counters.reconnects);
         let link = self.install_link(channel, seed);
+        self.seed_watch.probe_hashes = true;
         self.resume_on(link);
     }
 
@@ -1985,6 +1986,9 @@ impl Actor {
                 self.introduce();
             }
         }
+        if to_us && !self.joining {
+            self.probe_seed_after_reconnect(sender);
+        }
     }
 
     /// A PING_REQ: `origin` asks this peer to probe `target` for it (Java `PeerNode` PING_REQ, a
@@ -2361,37 +2365,73 @@ impl Actor {
             let Some(space) = space_name(stream).filter(|_| !bytes.is_empty()) else {
                 continue;
             };
-            match records::decode_sync_delta(bytes) {
-                Some(sync) => {
-                    let mut folded: HashSet<&str> = HashSet::new();
-                    for (entry_id, signed) in &sync.claims {
-                        if self
-                            .fold_claim(space, entry_id, signed)
-                            .is_some_and(|outcome| !outcome.is_refused())
-                        {
-                            folded.insert(entry_id.as_str());
-                        }
-                    }
-                    for state in &sync.states {
-                        let outcome = self.fold_remote_state(space, state);
-                        // A completion the claim held here displaces (SPEC §7.4).
-                        if outcome.is_some_and(FoldOutcome::is_refused)
-                            && let Some(entry_id) = records::state_entry_id(state)
-                            && folded.contains(entry_id)
-                            && let Some((_, signed)) = sync
-                                .claims
-                                .iter()
-                                .find(|(claimed, _)| claimed.as_str() == entry_id)
-                        {
-                            self.note_outbid_completion(space, entry_id, signed, state);
-                        }
-                    }
-                }
-                // Counted as an undecodable delta; the other streams still apply.
-                None => bump(&mut self.counters.deltas_undecodable),
-            }
+            // Counted as an undecodable delta inside; the other streams still apply.
+            self.fold_space_delta(space, bytes);
         }
         if malformed { Err(Malformed) } else { Ok(()) }
+    }
+
+    /// Folds one space's sync delta (a PULL_RESP stream, or a durable copy from
+    /// [`Actor::import_space`]): its claims first, then its states, each verified as any remote
+    /// one is. Answers how many claims and states changed the store, or `None` when the bytes do
+    /// not decode (counted as an undecodable delta).
+    fn fold_space_delta(&mut self, space: &str, bytes: &[u8]) -> Option<usize> {
+        let Some(sync) = records::decode_sync_delta(bytes) else {
+            bump(&mut self.counters.deltas_undecodable);
+            return None;
+        };
+        let mut applied = 0;
+        let mut folded: HashSet<&str> = HashSet::new();
+        for (entry_id, signed) in &sync.claims {
+            let outcome = self.fold_claim(space, entry_id, signed);
+            if outcome.is_some_and(|outcome| !outcome.is_refused()) {
+                folded.insert(entry_id.as_str());
+            }
+            applied += usize::from(outcome.is_some_and(FoldOutcome::is_applied));
+        }
+        for state in &sync.states {
+            let outcome = self.fold_remote_state(space, state);
+            applied += usize::from(outcome.is_some_and(FoldOutcome::is_applied));
+            // A completion the claim held here displaces (SPEC §7.4).
+            if outcome.is_some_and(FoldOutcome::is_refused)
+                && let Some(entry_id) = records::state_entry_id(state)
+                && folded.contains(entry_id)
+                && let Some((_, signed)) = sync
+                    .claims
+                    .iter()
+                    .find(|(claimed, _)| claimed.as_str() == entry_id)
+            {
+                self.note_outbid_completion(space, entry_id, signed, state);
+            }
+        }
+        Some(applied)
+    }
+
+    /// A space's whole state as its sync delta, what an empty replica would pull: every held
+    /// entry's signed state and every live claim (srad/durable-spaces.md section 3.1). `None`
+    /// when this peer does not hold the space; empty bytes when it holds nothing in it.
+    pub(super) fn export_space(&self, space: &str) -> Option<Vec<u8>> {
+        if !self.spaces.contains(space) {
+            return None;
+        }
+        let stream = format!("{STREAM_SPACE_PREFIX}{space}");
+        Some(self.whole_delta(&self.peer_id, &stream, &[]).unwrap_or_default())
+    }
+
+    /// Merges a state [`Actor::export_space`] wrote, as a delta from a member: every writer's
+    /// signature and every claim is checked, a changed entry is refused and the others kept, and
+    /// an entry whose lease ended meanwhile is not taken. Answers how many claims and states
+    /// changed the store, or `None` when this peer does not hold the space or the bytes do not
+    /// decode.
+    pub(super) fn import_space(&mut self, space: &str, bytes: &[u8]) -> Option<usize> {
+        if !self.spaces.contains(space) || bytes.is_empty() {
+            return None;
+        }
+        let applied = self.fold_space_delta(space, bytes)?;
+        if applied > 0 {
+            self.note_hub_activity();
+        }
+        Some(applied)
     }
 
     /// Enforces the peer revocations held, as Java's `onPeerRevoked` does when one lands: every
@@ -2527,6 +2567,15 @@ impl Actor {
             return Some(FoldOutcome::Refused(Refusal::ControlId));
         }
         if self.warrants.is_some() {
+            // D50: the claims that came before this entry's record are judged now, by its writer,
+            // before a completion authenticates against its holder's claim.
+            let waiting = self.warrants_take_pending(space, dto);
+            if !waiting.is_empty() {
+                let record = dto.get("record").and_then(Value::as_map);
+                for signed in &waiting {
+                    let _ = self.fold_claim_judged(space, &entry_id, signed, record);
+                }
+            }
             // SPEC §7.5, §7.5a: an authentic state is judged for its transition's actor before
             // it folds; one the fold would refuse anyway is left to the fold's own reason.
             let authentic = {
@@ -2630,6 +2679,19 @@ impl Actor {
     /// fold that was not refused wakes the waiting reads and takes; a claim that won the lattice
     /// derives `Taken` for the watches ([`Actor::after_claim`]).
     fn fold_claim(&mut self, space: &str, entry_id: &str, signed: &Map) -> Option<FoldOutcome> {
+        self.fold_claim_judged(space, entry_id, signed, None)
+    }
+
+    /// As [`Actor::fold_claim`], the warrants judging the claim by `arriving`, the verified
+    /// record of the state folding now, when this replica holds no record of the entry yet (D50).
+    /// A claim on an entry with no record either way waits for it, refused for now.
+    fn fold_claim_judged(
+        &mut self,
+        space: &str,
+        entry_id: &str,
+        signed: &Map,
+        arriving: Option<&Map>,
+    ) -> Option<FoldOutcome> {
         let now = self.now();
         if !self.spaces.contains(space) {
             bump(&mut self.counters.unopened_space_items);
@@ -2640,9 +2702,11 @@ impl Actor {
         }
         if self.warrants.is_some()
             && records::verify_claim_signature(&Value::Map(signed.clone()))
-            && !self.warrants_admit_claim(space, entry_id, signed)
+            && self.warrants_admit_claim(space, entry_id, signed, arriving)
+                != warrants::ClaimJudgement::Admitted
         {
-            // SPEC §7.5a: a claim needs `take` on its entry for its holder.
+            // SPEC §7.5a: a claim needs `take` on its entry for its holder; one on an entry not
+            // held yet waits for its record (D50), merging nothing now.
             return Some(FoldOutcome::Refused(Refusal::Unadmitted));
         }
         let slot = self.spaces.get_mut(space)?;

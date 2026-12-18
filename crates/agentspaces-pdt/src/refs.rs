@@ -166,11 +166,17 @@ pub struct RefStats {
     pub bases_fetched: u64,
     /// Heads this member wrote.
     pub swaps: u64,
+    /// Chain-node fetches a base walk started (one per `vg` node it asked the swarm for).
+    pub chain_fetches: u64,
 }
 
 struct Own {
     entry: EntryId,
     root: String,
+    /// The roots the head lists in `base` and its seq: it is withdrawn only once no live version it supersedes
+    /// remains (the cancel order, SPEC annex H).
+    base: Vec<String>,
+    seq: i64,
     renewed_at: Instant,
     superseded_at: Option<Instant>,
     displaced: bool,
@@ -184,6 +190,16 @@ struct RefState {
     ignored: HashSet<String>,
     stats: RefStats,
     own: Vec<Own>,
+    /// The heads the last read found loaded: what a read answers while every live head is still
+    /// loading (SPEC §9.4, the waits table; Java's `Refs.lastLoaded`).
+    loaded_heads: Vec<Head>,
+    /// Live roots a read's fetch ended without: no longer expected, so they bound no cancel.
+    unloadable: HashSet<String>,
+    /// Whether this merge's walk already had a chain-node fetch fail (Java's `ChainReader`).
+    chain_failed: bool,
+    /// The name's head events since the last look: every head is recorded as it arrives, one
+    /// written and cancelled between two reads included (Java's `toHead` on each event).
+    events: Option<agentspaces::space::SpaceEvents>,
 }
 
 /// The refs of an engine by name: each with its kind and its state.
@@ -284,14 +300,32 @@ impl Pdt {
     /// head's lease after its last) or withdrawal (a superseded head's grace); `None` when this
     /// member holds no head.
     pub async fn tick_due(&self) -> Option<Instant> {
-        let refs: Vec<Arc<tokio::sync::Mutex<RefState>>> = {
+        let refs: Vec<(String, String, Arc<tokio::sync::Mutex<RefState>>)> = {
             let refs = self.inner.refs.lock().unwrap_or_else(|e| e.into_inner());
-            refs.values().map(|(_, s)| s.clone()).collect()
+            refs.iter().map(|(name, (kind, s))| (name.clone(), kind.clone(), s.clone())).collect()
         };
         let mut due: Option<Instant> = None;
-        for state in refs {
-            let mut state = state.lock().await;
-            if let Some(next) = self.tend_own(&mut state).await {
+        for (name, kind, shared) in refs {
+            // A read holds the ref, and may wait its load timeout: the next tick tends it, well
+            // within the grace and half a lease (Java's, Python's and Ruby's tick do the same).
+            let Ok(mut state) = shared.try_lock() else { continue };
+            if state.own.is_empty() {
+                continue;
+            }
+            let Some(kind) = [pref::KIND_MAP, pref::KIND_SET, pref::KIND_TREE].into_iter().find(|k| *k == kind) else {
+                continue;
+            };
+            let handle = Ref { pdt: self.clone(), name, kind, state: Arc::clone(&shared) };
+            let Ok(live) = handle.live(&mut state).await else { continue };
+            for head in &live {
+                if let Some(inline) = &head.inline
+                    && !complete(&*self.inner.nodes, &head.root)
+                {
+                    apply_inline(&*self.inner.nodes, &head.root, inline);
+                }
+            }
+            let below = cancellable(&*self.inner.nodes, &state, &live);
+            if let Some(next) = self.tend_own(&mut state, &live, &below).await {
                 due = Some(due.map_or(next, |due| due.min(next)));
             }
         }
@@ -325,17 +359,39 @@ impl Pdt {
     }
 
     /// Withdraws this member's displaced and superseded heads and renews the rest at half their
-    /// lease; answers when it next has something to do.
-    async fn tend_own(&self, state: &mut RefState) -> Option<Instant> {
+    /// lease; answers when it next has something to do. An own head is superseded while it lies
+    /// below the lowest common base of the held heads (`below`, Java's `Refs.cancellable`),
+    /// whoever superseded it, and goes the grace after; its grace starts again when it stops being
+    /// superseded. It also waits while a version it supersedes is live, whoever wrote that
+    /// version, so a parent goes before its child and never becomes a head again through a
+    /// successor withdrawn first (PD-R-06; Java's `Refs.supersedesLive`); the oldest go first, so
+    /// an own chain still goes in one tick. An own head no longer live is forgotten.
+    async fn tend_own(&self, state: &mut RefState, live: &[Head], below: &HashSet<String>) -> Option<Instant> {
         let lease = self.inner.config.head_lease;
         let grace = self.inner.config.cancel_grace;
         let mut kept = Vec::new();
         let mut released = Vec::new();
+        let mut gone: HashSet<String> = HashSet::new();
         let mut due: Option<Instant> = None;
-        for mut own in std::mem::take(&mut state.own) {
-            let withdraw = own.displaced || own.superseded_at.is_some_and(|t| t.elapsed() >= grace);
+        let mut owned = std::mem::take(&mut state.own);
+        owned.sort_by_key(|own| own.seq);
+        for mut own in owned {
+            if !live.iter().any(|h| h.entry_id == own.entry.as_str()) {
+                released.push(own.root.clone()); // lapsed, withdrawn, or completed meanwhile
+                continue;
+            }
+            if below.contains(&own.root) {
+                own.superseded_at.get_or_insert_with(Instant::now);
+            } else {
+                own.superseded_at = None;
+            }
+            let waits = live
+                .iter()
+                .any(|h| h.seq < own.seq && own.base.contains(&h.root) && !gone.contains(&h.entry_id));
+            let withdraw = own.displaced || (own.superseded_at.is_some_and(|t| t.elapsed() >= grace) && !waits);
             if withdraw {
                 let _ = self.inner.space.cancel(&own.entry).await;
+                gone.insert(own.entry.as_str().to_string());
                 released.push(own.root.clone());
                 continue;
             }
@@ -345,7 +401,8 @@ impl Pdt {
                 }
                 own.renewed_at = Instant::now();
             }
-            let next = [Some(own.renewed_at + lease / 2), own.superseded_at.map(|t| t + grace)]
+            // a head that waits for a live parent adds no due time: the ticker's backstop period looks again
+            let next = [Some(own.renewed_at + lease / 2), own.superseded_at.filter(|_| !waits).map(|t| t + grace)]
                 .into_iter()
                 .flatten()
                 .min();
@@ -362,6 +419,59 @@ impl Pdt {
         state.own = kept;
         due
     }
+}
+
+/// The roots a writer may cancel, as Java's `Refs.cancellable`: the strict ancestors of the lowest
+/// common base of the held heads. A live head not held yet but still expected (its fetch never
+/// failed) bounds that base from below, since the base the fleet picks once it lands lies no
+/// higher. Empty when no head is held or the walks share no base within the bound. The walks read
+/// the versions this member recorded and the chain nodes it holds, and fetch nothing.
+fn cancellable(nodes: &dyn Nodes, state: &RefState, live: &[Head]) -> HashSet<String> {
+    let mut loadable = Vec::new();
+    let mut arriving = Vec::new();
+    for head in live {
+        if complete(nodes, &head.root) {
+            loadable.push(head.version());
+        } else if agentspaces::wire::pdt::cid::parse(&head.root).is_ok() && !state.unloadable.contains(&head.root) {
+            arriving.push(head);
+        }
+    }
+    let heads = ref_heads::heads_among(&loadable);
+    let Some((latest, others)) = heads.split_last() else { return HashSet::new() };
+    let walks: Vec<Vec<String>> = others
+        .iter()
+        .map(|h| known_walk(state, &h.root))
+        .chain(arriving.iter().map(|h| known_walk(state, &h.root)))
+        .collect();
+    let Some(lowest) = known_walk(state, &latest.root).into_iter().find(|c| walks.iter().all(|w| w.contains(c))) else {
+        return HashSet::new();
+    };
+    let mut below: HashSet<String> = known_walk(state, &lowest).into_iter().collect();
+    below.remove(&lowest);
+    below
+}
+
+/// The roots reachable from `root` over the base links this member knows (recorded versions,
+/// then held chain nodes), breadth first, within the walk bound; fetches nothing.
+fn known_walk(state: &RefState, root: &str) -> Vec<String> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut frontier = VecDeque::from([(root.to_string(), 0usize)]);
+    while let Some((c, depth)) = frontier.pop_front() {
+        if seen.contains(&c) {
+            continue;
+        }
+        seen.push(c.clone());
+        if depth >= MAX_BASE_STEPS {
+            continue;
+        }
+        let bases = state.known.get(&c).map(|h| h.base.clone()).or_else(|| state.chain.get(&c).map(|n| n.bases.clone()));
+        for b in bases.unwrap_or_default() {
+            if !seen.contains(&b) {
+                frontier.push_back((b, depth + 1));
+            }
+        }
+    }
+    seen
 }
 
 /// Whether every node of the tree under `root` is in the store.
@@ -464,9 +574,15 @@ impl Ref {
         &*self.pdt.inner.nodes
     }
 
-    /// The live heads of the name, each recorded among the known versions.
+    /// The live heads of the name, each recorded among the known versions, after the head events
+    /// since the last look.
     async fn live(&self, state: &mut RefState) -> Result<Vec<Head>, PdtError> {
         let template = Template::new(pref::PREF_TYPE).tag_eq(pref::NAME_TAG, &self.name);
+        if state.events.is_none() {
+            // opened on the first look: every head written from then on is recorded as it arrives
+            state.events = self.pdt.inner.space.watch(&template).await.ok();
+        }
+        self.record_events(state);
         let entries = self
             .pdt
             .inner
@@ -525,6 +641,49 @@ impl Ref {
         Ok(live)
     }
 
+    /// Records every head entry an event since the last look carries, live or not, among the known
+    /// versions, and stores its inline nodes, as Java's `Refs.onEvent` does with each head: a
+    /// version written and cancelled between two reads is then known by its own record, and a later
+    /// merge walks past it with no chain node to fetch (Python and Ruby, 2026-12-12).
+    fn record_events(&self, state: &mut RefState) {
+        let now = now_ms();
+        let mut events = state.events.take();
+        while let Some(event) = events.as_mut().and_then(agentspaces::space::SpaceEvents::try_next) {
+            let entry = &event.entry;
+            let Some(record) = PRef::decode(&cbor::encode(entry.payload())) else { continue };
+            if record.violation().is_some()
+                || record.name != self.name
+                || (record.kind != self.kind && !self.compatible(&record.kind))
+                || record.v != pref::VERSION
+            {
+                continue;
+            }
+            let (physical, logical, issuer) = head_order(entry.issued(), entry.issuer(), &record, now);
+            let ancestry = record.attr(pref::ANCESTRY_ATTR).map(str::to_string);
+            let head = Head {
+                root: record.root.clone(),
+                base: record.base.clone(),
+                seq: record.seq,
+                size: record.size,
+                mode: record.mode.clone(),
+                issuer,
+                physical,
+                logical,
+                entry_id: entry.entry_id().as_str().to_string(),
+                inline: record.nodes.clone(),
+                ancestry: ancestry.clone(),
+            };
+            if let Some(vg) = ancestry {
+                state.ancestry.entry(head.root.clone()).or_insert(vg);
+            }
+            if let Some(inline) = &head.inline {
+                apply_inline(self.nodes(), &head.root, inline);
+            }
+            know(state, &head);
+        }
+        state.events = events;
+    }
+
     /// A tree ref and a map ref read the same nodes; a reader of one accepts the other's heads.
     fn compatible(&self, kind: &str) -> bool {
         matches!((self.kind, kind), (pref::KIND_TREE, pref::KIND_MAP) | (pref::KIND_MAP, pref::KIND_TREE))
@@ -563,11 +722,46 @@ impl Ref {
         while fetches.join_next().await.is_some() {}
         let versions: Vec<RefVersion> = live.iter().map(Head::version).collect();
         let nodes = self.nodes();
-        let heads = ref_heads::loaded_heads(&versions, |v| complete(nodes, &v.root));
-        Ok(heads
+        for head in &live {
+            if complete(nodes, &head.root) {
+                state.unloadable.remove(&head.root);
+            } else {
+                state.unloadable.insert(head.root.clone());
+            }
+        }
+        state.unloadable.retain(|root| live.iter().any(|h| &h.root == root));
+        let heads: Vec<Head> = ref_heads::loaded_heads(&versions, |v| complete(nodes, &v.root))
             .into_iter()
             .filter_map(|v| live.iter().find(|h| h.root == v.root && h.entry_id == v.entry_id).cloned())
-            .collect())
+            .collect();
+        if !heads.is_empty() {
+            state.loaded_heads = heads.clone();
+            return Ok(heads);
+        }
+        if live.is_empty() {
+            return Ok(heads);
+        }
+        // While every live version is still loading, the heads are the last ones a read found
+        // loaded: a reader whose fetch of the newer version runs slow (once the writer cancelled
+        // the version it held) answers that version, never the empty value, until a newer one
+        // loads (SPEC §9.4; Java's `Refs.lastLoaded`). A reader that never loaded one reads empty.
+        Ok(Self::last_loaded(nodes, state))
+    }
+
+    /// The last heads a read found loaded when this reader still holds them all, else the held
+    /// version with the largest seq it knows; none when it holds no version.
+    fn last_loaded(nodes: &dyn Nodes, state: &RefState) -> Vec<Head> {
+        if !state.loaded_heads.is_empty() && state.loaded_heads.iter().all(|h| complete(nodes, &h.root)) {
+            return state.loaded_heads.clone();
+        }
+        state
+            .known
+            .values()
+            .filter(|v| complete(nodes, &v.root))
+            .max_by(|x, y| (x.seq, x.physical, x.logical, &x.issuer).cmp(&(y.seq, y.physical, y.logical, &y.issuer)))
+            .cloned()
+            .into_iter()
+            .collect()
     }
 
     /// The heads of the ref, loaded, in merge order (the last is the latest).
@@ -625,8 +819,13 @@ impl Ref {
         }
         let cid = state.ancestry.get(root)?.clone();
         if self.nodes().get(&cid).is_none() {
+            if state.chain_failed {
+                return None; // this merge already waited one load timeout for a chain node
+            }
+            state.stats.chain_fetches += 1;
             let options = FetchOptions { prefer: sources.to_vec(), timeout: Some(self.pdt.inner.config.load_timeout), ..Default::default() };
             let _ = self.pdt.inner.content.fetch_tree(&cid, options).await;
+            state.chain_failed = self.nodes().get(&cid).is_none();
         }
         let bytes = self.nodes().get(&cid)?;
         match VgNode::decode(&cid, &bytes) {
@@ -703,6 +902,9 @@ impl Ref {
         if heads.iter().all(|h| h.base.is_empty()) {
             return Some(Base::Empty);
         }
+        // One failed chain batch per merge: after it the walk reads what it holds, so a merge costs
+        // one load timeout, not one per missing node (Java's `ChainReader`).
+        state.chain_failed = false;
         let sources = Self::chain_sources(state, heads);
         let mut walks = Vec::new();
         for h in heads {
@@ -799,7 +1001,15 @@ impl Ref {
                 own.superseded_at = Some(Instant::now());
             }
         }
-        state.own.push(Own { entry: entry.clone(), root: root.clone(), renewed_at: Instant::now(), superseded_at: None, displaced: false });
+        state.own.push(Own {
+            entry: entry.clone(),
+            root: root.clone(),
+            base: base.clone(),
+            seq,
+            renewed_at: Instant::now(),
+            superseded_at: None,
+            displaced: false,
+        });
         // The ticker withdraws the superseded heads after their grace and renews this one.
         self.pdt.inner.wake.notify_one();
         state.stats.swaps += 1;

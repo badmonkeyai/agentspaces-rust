@@ -33,13 +33,13 @@ use std::time::{Duration, SystemTime};
 
 use agentspaces::clock::SystemClock;
 use agentspaces::group::GroupSpec;
-use agentspaces::peer::{Peer, PeerConfig, default_dialers};
+use agentspaces::peer::{Peer, PeerConfig, PeerEvent, default_dialers};
 use agentspaces::transport::Dialer;
 use agentspaces::wire::bodies::STREAM_SPACE_PREFIX;
 use agentspaces::wire::identity::Identity;
 use serde_json::Value as Json;
 use support::LossyDialer;
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use tokio::time::Instant;
 
 const FOUNDING: &str = "agentspaces-rust-interop-v1";
@@ -294,21 +294,34 @@ fn topics(peer_states: &[agentspaces::wire::cbor::Map]) -> Vec<String> {
         .collect()
 }
 
+/// Waits, on the peer's fold events rather than on a timer, until it holds `count` entries.
 async fn until_rust_holds(peer: &Peer, count: usize, limit: Duration) {
     let deadline = Instant::now() + limit;
+    let mut events = peer.subscribe();
     loop {
         let held = peer.space_states(SPACE).await;
         if held.len() >= count {
             return;
         }
-        assert!(
-            Instant::now() < deadline,
-            "Rust holds {} of {count} entries {:?}: {:?}",
-            held.len(),
-            topics(&held),
-            peer.counters().await
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let folded = loop {
+            match tokio::time::timeout_at(deadline, events.recv()).await {
+                Ok(Ok(PeerEvent::StateFolded { space, .. })) if space == SPACE => break true,
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => break true,
+                Ok(Ok(_)) => {}
+                Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => break false,
+            }
+        };
+        if !folded {
+            let held = peer.space_states(SPACE).await;
+            assert!(
+                held.len() >= count,
+                "Rust holds {} of {count} entries {:?}: {:?}",
+                held.len(),
+                topics(&held),
+                peer.counters().await
+            );
+            return;
+        }
     }
 }
 
@@ -327,28 +340,28 @@ async fn a_rust_dial_only_peer_converges_on_a_java_write_it_missed() {
     let period = Duration::from_millis(200);
     let peer = dial_only(java.port, &lossy, period).await;
     peer.pull_space(SPACE).await.expect("pull");
+    // The pull's answer brings the first entry; the Java node answers this link's DIGESTs in the
+    // order they came, so every later answer naming the space answers one of the peer's rounds.
     until_rust_holds(&peer, 1, DEADLINE).await;
 
-    // Every round from here on may bring it; none before could.
-    let rounds = peer.counters().await.dial_rounds;
     lossy.set_dropping(true);
     java.ask("write-task missed 2").await;
-    let deadline = Instant::now() + DEADLINE;
-    while lossy.dropped() == 0 {
-        assert!(
-            Instant::now() < deadline,
-            "the Java node's rumor never came:\n{}",
-            java.log_tail()
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    assert!(
+        lossy.wait_dropped(1, DEADLINE).await,
+        "the Java node's rumor never came:\n{}",
+        java.log_tail()
+    );
     lossy.set_dropping(false);
     // An idle peer's period is at most 32 times the base: a couple of such periods suffice.
     until_rust_holds(&peer, 2, period * 32 * 2).await;
     let counters = peer.counters().await;
     assert_eq!(counters.reconnects, 0, "no reconnect brought it");
+    // A round brought it, but not necessarily one that started after the write: the Java node
+    // answers a DIGEST with what it holds when it answers, so under load its paced answer to a
+    // round sent before the write (counted before it) can carry the write (2026-12-10: 6 of 24
+    // loaded runs; held deterministically by holding that round's DIGEST in transit).
     assert!(
-        counters.dial_rounds > rounds,
+        counters.dial_rounds >= 1,
         "a round brought it: {counters:?}"
     );
     let _ = peer.close().await;

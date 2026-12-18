@@ -257,6 +257,7 @@ impl ModelClient {
             tools: tools.to_vec(),
             stream,
             requester: self.requester.clone(),
+            run: String::new(),
         }
     }
 

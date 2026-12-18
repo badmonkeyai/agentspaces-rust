@@ -1239,7 +1239,9 @@ impl Actor {
     /// holder judged its take before this peer's claim reached it, later than the settle window
     /// (SPEC §7.4, the settle guarantee), ran its action and completed; its completion fails to
     /// authenticate against the claim held here, so it stays dropped, as SPEC §11a.4 has every
-    /// replica do. When it authenticates under its own claim, and its holder is not revoked:
+    /// replica do. When it authenticates under its own claim, its holder is not revoked, and, in
+    /// a warranted group, its holder may take the entry at that claim's own `stamp` (D65; Java
+    /// `admitsEntry` TAKE, after the revocation check):
     ///
     /// - while this peer still holds the entry present under a live claim, the completion is
     ///   noted, so this peer's take, when it is judged, or its completion, when it comes,
@@ -1321,7 +1323,21 @@ impl Actor {
         {
             return;
         }
+        // A revoked holder's completion failed above; an unadmitted one is no evidence either
+        // (Java: the revocation view, then `admitsEntry` TAKE at the displaced claim's stamp).
+        // A recordless completion is judged over the record held here, as it authenticated.
+        let Some(record) = received
+            .get("record")
+            .and_then(Value::as_map)
+            .or_else(|| state.get("record").and_then(Value::as_map))
+            .cloned()
+        else {
+            return;
+        };
         let entry_id = entry_id.to_owned();
+        if !self.warrants_admit_displaced_completion(space, displaced, &record) {
+            return;
+        }
         let Some(slot) = self.spaces.get_mut(space) else {
             return;
         };
@@ -2382,9 +2398,11 @@ mod settle_pairing_tests {
 
     use super::super::serve::RELAYED_ANSWER_BURST;
     use super::super::tests::test_actor;
+    use super::super::warrants::WarrantsState;
     use super::super::{Actor, Via};
     use super::claim_epoch;
     use crate::clock::ManualClock;
+    use crate::peer::WarrantsConfig;
 
     const SPACE: &str = "tasks";
     const T0: i64 = 1_900_000_000_000;
@@ -2571,6 +2589,152 @@ mod settle_pairing_tests {
         }
         let slot = w.spaces.get(SPACE).expect("space");
         assert_eq!(slot.settle.unproven(&race.entry), 4);
+    }
+
+    /// The founder's book for `w`'s race: every space `guarded` (a member takes only its own
+    /// entries), with a `taker` role that takes any entry of `tasks`; and, when `taker_until` is
+    /// given, a grant of `taker` to `l`'s peer live from a day before `T0` until that instant.
+    /// Bound on `w`, which makes its group warranted from here on.
+    fn warrant(w: &mut Actor, l: &Actor, taker_until: Option<i64>) {
+        use agentspaces_wire::warrants::{
+            self, CustomRole, Permission, Posture, RoleBook, RoleGrant, WarrantsIndex,
+        };
+
+        const DAY: i64 = 24 * 3_600_000;
+        let founder = agentspaces_wire::identity::Identity::generate().expect("identity");
+        let book = RoleBook::new(
+            "zGroup",
+            1,
+            &format!("{}:0:{}", T0 - DAY, founder.peer_id()),
+            Posture::Guarded,
+            Vec::new(),
+            vec![(
+                "taker".to_owned(),
+                CustomRole::new(
+                    "Takes any task",
+                    vec![Permission::parse("take tasks any").expect("permission")],
+                )
+                .expect("role"),
+            )],
+            Vec::new(),
+            None,
+            founder.peer_id(),
+            founder.public_raw(),
+            None,
+        )
+        .expect("book")
+        .signed(&founder);
+        let mut index = WarrantsIndex::new("zGroup", founder.peer_id());
+        index.offer_book(&book, T0 - DAY);
+        if let Some(until) = taker_until {
+            let not_before = T0 - DAY;
+            let grant = RoleGrant::new(
+                "zGroup",
+                &warrants::peer_subject(l.identity.peer_id()),
+                vec!["taker".to_owned()],
+                1,
+                1,
+                &format!("{not_before}:1:{}", founder.peer_id()),
+                warrants::Instant::from_millis(not_before),
+                warrants::Instant::from_millis(until),
+                founder.peer_id(),
+                founder.public_raw(),
+                None,
+            )
+            .expect("grant")
+            .signed(&founder);
+            index.offer_grant(&grant, T0 - DAY, true);
+        }
+        let mut state = WarrantsState::new(WarrantsConfig::new());
+        state.bind_for_test(index);
+        w.warrants = Some(state);
+    }
+
+    /// The race with `l`'s claim merged at `w` before `w`'s group judges warrants (so the claim
+    /// is kept as displaced evidence); then the book binds at `w`, whose clock moves to
+    /// `T0 + 5 s`, and `w_completes` has `w` complete with its own work first.
+    fn warranted_race(taker_until: Option<i64>, w_completes: bool) -> (Actor, Race) {
+        let (mut w, w_clock) = actor(T0);
+        let (mut l, _) = actor(T0 + 10);
+        let race = run_race(&mut w, &mut l, true);
+        deliver(&mut w, &race.l_claim);
+        assert_eq!(
+            w.spaces
+                .get(SPACE)
+                .expect("space")
+                .settle
+                .displaced_claims(&race.entry),
+            1
+        );
+        if w_completes {
+            let holder = w.actor_id(None);
+            assert!(
+                w.space_settle(SPACE, &race.entry, &holder, race.w_epoch, None)
+                    .is_some()
+            );
+            w.space_complete(SPACE, &race.entry, &holder, race.w_epoch, None, None)
+                .expect("w completes");
+        }
+        warrant(&mut w, &l, taker_until);
+        w_clock.set(T0 + 5_000);
+        (w, race)
+    }
+
+    /// SPEC §7.4 rule two in a warranted group (Java `noteOutbidCompletion`, `admitsEntry`): the
+    /// displaced holder's completion authenticates under its claim, but the `guarded` book lets
+    /// it take only its own entries and `w` wrote this one, so its completion is no evidence: it
+    /// is not noted (`w`'s take does the work) and, when `w` completed first, not counted as a
+    /// duplicate.
+    #[tokio::test]
+    async fn an_unadmitted_displaced_holders_completion_is_no_evidence() {
+        let (mut w, race) = warranted_race(None, false);
+        deliver(&mut w, &state_alone(&race.l_completion));
+        assert_eq!(
+            w.spaces
+                .get(SPACE)
+                .expect("space")
+                .settle
+                .unproven(&race.entry),
+            1,
+            "kept, and judged against the displaced claim"
+        );
+        assert_eq!(outbid(&w, &race.entry), None, "not noted");
+        let holder = w.actor_id(None);
+        assert!(
+            w.space_settle(SPACE, &race.entry, &holder, race.w_epoch, None)
+                .is_some(),
+            "w's take does the work"
+        );
+        assert_eq!(w.counters.outbid_acknowledged, 0);
+
+        let (mut w, race) = warranted_race(None, true);
+        deliver(&mut w, &state_alone(&race.l_completion));
+        assert_eq!(
+            w.counters.duplicate_completions, 0,
+            "an unadmitted holder's completion is no duplicate"
+        );
+    }
+
+    /// The control, and D65: `l`'s `taker` grant ended at `T0 + 1 s`, after its claim's stamp
+    /// (`T0 + 10 ms`) and before `w` hears the completion (`T0 + 5 s`). Judged at the claim's
+    /// own stamp, the holder was admitted: its completion is noted as before, and counted as a
+    /// duplicate when `w` completed first.
+    #[tokio::test]
+    async fn an_admitted_displaced_holders_completion_is_noted_judged_at_its_claims_stamp() {
+        let (mut w, race) = warranted_race(Some(T0 + 1_000), false);
+        deliver(&mut w, &state_alone(&race.l_completion));
+        assert_eq!(outbid(&w, &race.entry), Some(race.w_epoch), "noted");
+        let holder = w.actor_id(None);
+        assert!(
+            w.space_settle(SPACE, &race.entry, &holder, race.w_epoch, None)
+                .is_none(),
+            "w's take acknowledges l's completion instead of doing the work"
+        );
+        assert_eq!(w.counters.outbid_acknowledged, 1);
+
+        let (mut w, race) = warranted_race(Some(T0 + 1_000), true);
+        deliver(&mut w, &state_alone(&race.l_completion));
+        assert_eq!(w.counters.duplicate_completions, 1, "counted once");
     }
 
     /// The displaced holder: it completed, then adopted the better claim. It offers its claim at

@@ -58,11 +58,16 @@
 //!    which stays the vector-pinned array of grants; the expiry and the book's trusted keys (D25) apply at
 //!    each judgement.
 //!
+//! A take or completion whose entry a replica does not hold yet is not judged (D50): it waits, acknowledged
+//! like other late evidence, in [`PendingClaims`], and is judged by the entry's real writer once the record
+//! arrives, so an owner's take of its own entry heard before the entry lands, and a stranger's is still refused.
+//!
 //! A legacy group never builds any of this, so its frames, advertisements and records are
 //! untouched. The module is sans-IO: every instant is an argument in epoch milliseconds.
 #![warn(missing_docs)]
 
 mod index;
+mod pending;
 mod permission;
 mod records;
 mod secrecy;
@@ -72,6 +77,7 @@ pub use index::{
     PEER_ANSWERS_MAX, PEER_ASKS, ProvedDelegation, RecordVerdict, Refusals, SignerStanding,
     WarrantsIndex, WarrantsRecord, covers_kind, covers_space, posture_of, reserved,
 };
+pub use pending::{MAX_PENDING_CLAIM_ENTRIES, MAX_PENDING_CLAIMS_PER_ENTRY, PendingClaims};
 pub use permission::{
     ANY, EVERY_SPACE, MAX_KIND, MAX_SCOPE, MAX_SPACE, MAX_STAMP, MAX_TAG, MAX_TEXT, OP, OPERATIONS,
     OWN, Permission, PermissionSyntaxError, READ, STAMP, TAKE, WRITE, key_order, kind_covers,
@@ -254,6 +260,69 @@ impl Standing {
             _ => None,
         }
     }
+}
+
+/// A signer's rank for replacing grants (D46): founder over officer over steward; none lowest.
+pub fn rank(standing: Standing) -> u8 {
+    match standing {
+        Standing::Founder => 3,
+        Standing::Officer => 2,
+        Standing::Steward => 1,
+        Standing::None => 0,
+    }
+}
+
+/// Whether a signer of this standing may grant the role (D46): the founder and an officer every
+/// role, a steward every role but `officer`, a signer without standing none.
+pub fn may_grant(signer: Standing, role: &str) -> bool {
+    match signer {
+        Standing::Founder | Standing::Officer => true,
+        Standing::Steward => role != Role::Officer.wire(),
+        Standing::None => false,
+    }
+}
+
+/// Outrank to replace (D46, SPEC §7.5a; Java `WarrantRules.replaceRefusal`): why a newer grant for
+/// a subject does not replace the counted one, or `None` when it does. It replaces only when its
+/// signer stands at least as high as the counted grant's signer and may grant every role either
+/// grant names; otherwise it is dropped as `outranked`, without a strike.
+pub fn replace_refusal(
+    older_signer: Standing,
+    older_roles: &[String],
+    newer_signer: Standing,
+    newer_roles: &[String],
+) -> Option<String> {
+    if rank(newer_signer) < rank(older_signer) {
+        return Some(format!(
+            "outranked: a grant a {} signed is replaced only by a signer that stands as high",
+            older_signer.as_str()
+        ));
+    }
+    older_roles
+        .iter()
+        .chain(newer_roles.iter())
+        .find(|role| !may_grant(newer_signer, role))
+        .map(|role| {
+            format!(
+                "outranked: a {} may not grant {role}, which the grants name",
+                newer_signer.as_str()
+            )
+        })
+}
+
+/// Whether a counted grant counts for an act (D65, SPEC §7.5a draft; Java
+/// `WarrantRules.countsFor`): when it is live on the judge's clock `now_ms`, or when it names at
+/// least one role and was live at the act's own time `act_ms`, an instant strictly before
+/// `now_ms`. A grant that names no role, a revocation, counts for no act whenever stamped. An act
+/// with no stamp of its own (`act_ms` `None`, or not positive) is judged as it happens.
+///
+/// The act's time is the physical part of its HLC stamp: a merged record's `issued`, a renewal's
+/// lease stamp, a merged claim's `stamp`.
+pub fn counts_for(grant: &RoleGrant, now_ms: i64, act_ms: Option<i64>) -> bool {
+    if grant.live_at(now_ms) {
+        return true;
+    }
+    act_ms.is_some_and(|act| act > 0 && act < now_ms && !grant.revokes() && grant.live_at(act))
 }
 
 /// Why a valid grant does not count from a signer of `signer` standing, or `None` when it counts

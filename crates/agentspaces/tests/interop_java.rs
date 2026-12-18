@@ -870,7 +870,12 @@ async fn s6b_tcp_to_a_tls_seed_fails_cleanly() {
     let took = started.elapsed();
     let counters = peer.counters().await;
     println!("unreachable after {took:?}: {counters:?}");
-    assert!(!peer.is_connected());
+    // No link ever worked: not one frame from the seed verified. `is_connected` is no measure
+    // here: the redial goes on past the event (the round after the window's lapse dials at
+    // once), the TLS seed accepts its TCP connection, and the peer holds that link until the
+    // seed drops it, so it can read true at any moment (2026-12-10: seen under load).
+    assert_eq!(counters.frames_received, 0, "no link worked: {counters:?}");
+    assert!(counters.windows_lapsed >= 1, "{counters:?}");
     assert!(
         took < window + RECONNECT_INTERVAL + DIAL_TIMEOUT + REFUSAL_SLACK,
         "unreachable only after {took:?}"
