@@ -14,7 +14,7 @@
 // limitations under the License.
 
 //! The warrants worker of the cross-language warranted-group test (`WarrantsCrossLanguageTest` in
-//! the AgentSpaces repository's `agentspaces-spoilers`; srad/authorization.md AZ-G-07, AZ-J-08): a
+//! the AgentSpaces repository's `agentspaces-spoilers`): a
 //! Rust member of a Java-founded warranted group, joined by GroupID through one seed over plain
 //! TCP. It stays until told to exit or its deadline passes.
 //!

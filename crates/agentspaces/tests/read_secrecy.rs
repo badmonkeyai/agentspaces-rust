@@ -14,7 +14,7 @@
 // limitations under the License.
 
 //! Read secrecy for `closed` spaces over the in-memory network (SPEC §7.5a *Read secrecy*, §5.3
-//! *Gated streams*; srad/authorization.md D29, AZ-E-04, T15), the scenarios of Java's
+//! *Gated streams*), the scenarios of Java's
 //! `ReadSecrecyTest`: `f` founds the group and listens, `r` holds `reporter` (`read ledger`), `n`
 //! is a plain member, and `w` holds `orders` (`write ledger/Order#v1 own`, no read), a drop box.
 //! `ledger` and `vault` are closed, `jobs` guarded and `lobby` open. Each member opened its

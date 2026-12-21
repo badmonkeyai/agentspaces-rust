@@ -1025,3 +1025,163 @@ fn a_steward_cannot_demote_an_officer_d46() {
     index.offer_grant(&grant(&o, &peer(&x), &[], 2), NOW, true);
     assert!(index.grant(&peer(&x), NOW).unwrap().roles.is_empty());
 }
+
+/// SPEC §7.5a draft *Person subjects* (2026-12-20; Java
+/// `WarrantsIndexTest.aPersonGrantIsLookedUpOnlyAndNeverGivesAnAgentARight`): a `person:` grant is
+/// looked up by `person_roles`, live, counted, roles the book defines with no permission; it
+/// counts against the subject cap; D46 and D65 hold for it; and no agent, peer or delegation is
+/// judged under it: no write, take or read, no standing, no officer. `held_until` is the latest
+/// `notAfter` held for a subject, from any signer, counted or not.
+#[test]
+fn a_person_grant_is_looked_up_only_and_never_gives_an_agent_a_right() {
+    let f = founder();
+    let (o, st, m, w) = (
+        member("officer"),
+        member("steward"),
+        member("m"),
+        member("w"),
+    );
+    let extra = vec![
+        (
+            "analyst".to_owned(),
+            CustomRole::new("Acknowledges alerts in the watch app", Vec::new()).unwrap(),
+        ),
+        (
+            "auditor".to_owned(),
+            CustomRole::new("Reads the watch app's history", Vec::new()).unwrap(),
+        ),
+    ];
+    let mut index = index();
+    index.offer_book(&book_with(&f, 1, &[&o], None, extra), NOW);
+    index.offer_grant(&grant(&f, &peer(&o), &["officer"], 1), NOW, true);
+    index.offer_grant(&grant(&f, &peer(&st), &["steward"], 1), NOW, true);
+    let ana = warrants::person_subject("https://login.example.org", "ana").unwrap();
+    let bo = warrants::person_subject("https://login.example.org", "bo").unwrap();
+    let sorted = |set: std::collections::BTreeSet<String>| set.into_iter().collect::<Vec<_>>();
+    assert!(
+        index.person_roles(&ana, NOW).unwrap().is_empty(),
+        "no grant"
+    );
+    assert_eq!(index.held_until(&ana), None);
+    let book = index.book(NOW).cloned();
+    assert!(warrants::person_role("analyst", book.as_ref()));
+    assert!(
+        !warrants::person_role("worker", book.as_ref()),
+        "a role with permissions"
+    );
+    assert!(
+        !warrants::person_role("officer", book.as_ref()),
+        "a built-in role"
+    );
+    assert!(!warrants::person_role("analyst", None), "no book");
+
+    // live: the custom roles without permissions; a role that carries permissions is never a
+    // person's
+    let subjects = index.subject_count();
+    index.offer_grant(
+        &grant(&f, &ana, &["analyst", "auditor", "worker"], 1),
+        NOW,
+        true,
+    );
+    assert_eq!(
+        index.subject_count(),
+        subjects + 1,
+        "people count against the subject cap"
+    );
+    assert_eq!(
+        sorted(index.person_roles(&ana, NOW).unwrap()),
+        ["analyst", "auditor"]
+    );
+    assert_eq!(
+        sorted(index.person_roles(&ana, T0 + 7 * DAY - 1).unwrap()),
+        ["analyst", "auditor"]
+    );
+    assert!(
+        index.person_roles(&ana, T0 + 7 * DAY).unwrap().is_empty(),
+        "expired at notAfter"
+    );
+    assert!(
+        index
+            .person_roles(&peer(&m), NOW)
+            .unwrap_err()
+            .contains("person:")
+    );
+
+    // never a right for anyone: no agent, peer or delegation is judged under a person subject
+    for who in [&m, &w, &st] {
+        assert!(
+            !index
+                .subjects_of(&agent(who), NOW)
+                .iter()
+                .any(|s| warrants::is_person_subject(s))
+        );
+        let roles = index.roles(&agent(who), NOW);
+        for role in ["analyst", "auditor", "worker"] {
+            assert!(!roles.contains(role), "{role}");
+        }
+        assert!(!index.peer_reads(who.peer_id(), "ledger", NOW));
+        assert!(!index.peer_writes(who.peer_id(), "ledger", NOW));
+        for (verb, space, own) in [
+            ("write", "ledger", true),
+            ("read", "ledger", false),
+            ("take", "jobs", false),
+        ] {
+            assert!(
+                !index
+                    .judge(&agent(who), verb, space, None, own, &none(), NOW)
+                    .permitted,
+                "{verb} {space}"
+            );
+        }
+    }
+    assert!(
+        !index
+            .officers(NOW)
+            .iter()
+            .any(|s| warrants::is_person_subject(s))
+    );
+    assert_eq!(
+        index.signers(NOW).len(),
+        3,
+        "the founder, the officer, the steward: a person never signs"
+    );
+
+    // D46: a steward cannot revoke the founder's person grant; the founder can
+    let lifetime = warrants::MAX_GRANT_LIFETIME_MILLIS;
+    index.offer_grant(
+        &grant_at(&st, &ana, &[], 2, T0 + 2_000, lifetime),
+        NOW,
+        true,
+    );
+    assert_eq!(
+        sorted(index.person_roles(&ana, NOW).unwrap()),
+        ["analyst", "auditor"],
+        "outranked"
+    );
+    index.offer_grant(&grant_at(&f, &ana, &[], 3, T0 + 3_000, 7 * DAY), NOW, true);
+    assert!(index.person_roles(&ana, NOW).unwrap().is_empty(), "revoked");
+    assert_eq!(
+        index.held_until(&ana),
+        Some(Instant::from_millis(T0 + 2_000 + lifetime)),
+        "the latest notAfter held, the outranked steward's included"
+    );
+
+    // D65: an ended grant counts for no lookup from its end on
+    index.offer_grant(&grant(&o, &bo, &["analyst"], 1), NOW, true);
+    assert_eq!(sorted(index.person_roles(&bo, NOW).unwrap()), ["analyst"]);
+    let end = NOW + 1_000;
+    index.offer_grant(
+        &grant_at(&o, &bo, &["analyst"], 2, end - lifetime, lifetime),
+        NOW,
+        true,
+    );
+    assert_eq!(
+        sorted(index.person_roles(&bo, NOW).unwrap()),
+        ["analyst"],
+        "before its end"
+    );
+    assert!(
+        index.person_roles(&bo, end).unwrap().is_empty(),
+        "ended (D65)"
+    );
+}

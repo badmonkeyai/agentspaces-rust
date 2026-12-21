@@ -13,8 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Read secrecy for `closed` spaces (SPEC §7.5a *Read secrecy*, §5.3 *Gated streams*;
-//! srad/authorization.md D29, AZ-E-04), the judgements of Java's `WarrantsAdmission` (`serving`,
+//! Read secrecy for `closed` spaces (SPEC §7.5a *Read secrecy*, §5.3 *Gated streams*),
+//! the judgements of Java's `WarrantsAdmission` (`serving`,
 //! `readsAll`, `readsAny`, `admitsRead`, `explainRead`, `dropBox`, `refusesAttach`) and
 //! `GroupWarrants.servingTo` over one replica's [`WarrantsIndex`]. The peer asks them on every path
 //! that serves a space's state, and for every local read; nothing here adds a frame, a field, a

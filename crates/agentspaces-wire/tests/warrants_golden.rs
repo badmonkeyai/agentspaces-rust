@@ -30,7 +30,7 @@ use agentspaces_wire::warrants::{
 use common::{golden, hex, s};
 
 /// Every warrants vector of `golden.json`, spelled out (the coverage gate reads these names).
-const VECTORS: [&str; 19] = [
+const VECTORS: [&str; 20] = [
     "warrants_permission_cases",
     "warrants_permission_malformed",
     "warrants_role_book_cbor",
@@ -48,6 +48,7 @@ const VECTORS: [&str; 19] = [
     "warrants_role_grant_expired_cbor",
     "warrants_role_grant_officer_delegation_cbor",
     "warrants_role_grant_revoke_cbor",
+    "warrants_role_grant_person_cbor",
     "warrants_roles_hint",
     "warrants_cases",
 ];
@@ -410,4 +411,33 @@ fn a_strict_reader_refuses_what_java_refuses() {
     assert!(Permission::from_value(&stamp).is_err());
     // A book over 32 KiB is refused before it is decoded.
     assert!(RoleBook::read(&vec![0u8; warrants::MAX_BOOK_BYTES + 1]).is_err());
+}
+
+/// SPEC §7.5a draft *Person subjects* (2026-12-20): the founder's grant of `analyst` to
+/// the person `ana` at `https://idp.example.org` decodes, verifies, re-encodes and re-signs byte
+/// for byte, and its subject is the digest [`warrants::person_subject`] gives. A person grant
+/// never rides the `aspace:roles` hint, and a person never names a built-in role.
+#[test]
+fn the_person_grant_vector_decodes_verifies_and_re_encodes_byte_for_byte() {
+    let wire = hex("warrants_role_grant_person_cbor");
+    let grant = RoleGrant::read(&wire).expect("the person grant decodes");
+    assert_eq!(grant.encode(), wire);
+    assert!(grant.verifies());
+    assert_eq!(grant.clone().signed(&founder()).encode(), wire);
+    assert_eq!(
+        grant.subject,
+        warrants::person_subject("https://idp.example.org", "ana").unwrap()
+    );
+    assert!(warrants::is_person_subject(&grant.subject));
+    assert_eq!(grant.roles, ["analyst".to_owned()]);
+    assert!(grant_refusal(&grant, Standing::Founder).is_none());
+    assert!(warrants::hint(std::slice::from_ref(&grant)).is_err());
+    let smuggled = warrants::base64url_encode(&cbor::encode(&Value::Array(vec![grant.to_value()])));
+    assert!(warrants::read_hint(&smuggled).is_err());
+    let mut officer = cbor::decode(&wire).unwrap();
+    officer
+        .as_map_mut()
+        .unwrap()
+        .insert("roles", Value::Array(vec![Value::from("officer")]));
+    assert!(RoleGrant::from_value(&officer).is_err());
 }

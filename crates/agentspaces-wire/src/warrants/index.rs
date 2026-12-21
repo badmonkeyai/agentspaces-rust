@@ -28,7 +28,8 @@ use super::records::{Instant, RoleBook, RoleGrant};
 use super::{
     BOOK_TYPE, CREDENTIAL_TYPE, GRANT_TYPE, MAX_CHAIN, MAX_DRIFT_MILLIS, PEER_PREFIX, Posture,
     Role, SPACE, Standing, agent_subject, book_refusal_after, counts_for, grant_refusal,
-    is_peer_subject, names_signer, peer_of, peer_subject, replace_refusal,
+    is_peer_subject, is_person_subject, names_signer, peer_of, peer_subject, person_role,
+    replace_refusal,
 };
 
 /// The most subjects the index holds grants for (AZ-J-10).
@@ -805,6 +806,46 @@ impl WarrantsIndex {
     pub fn grant(&mut self, subject: &str, now_ms: i64) -> Option<RoleGrant> {
         self.refresh(now_ms);
         self.view.newest.get(subject).cloned()
+    }
+
+    /// The roles a person holds now (SPEC §7.5a draft *Person subjects*, 2026-12-20; Java
+    /// `WarrantsIndex.personRoles`): of the counted grant of its `person:`
+    /// subject, when it is live, each role the counted book defines as a custom role that carries
+    /// no permission ([`person_role`](super::person_role)). A lookup only: no agent, peer or
+    /// delegation is ever judged under a person subject ([`Self::subjects_of`]), so a person grant
+    /// admits no write, take or read, gives no standing and never rides the `aspace:roles` hint.
+    /// Empty with no live grant or no counted book; an error for a subject that is not `person:`.
+    pub fn person_roles(&mut self, subject: &str, now_ms: i64) -> Result<BTreeSet<String>, String> {
+        if !is_person_subject(subject) {
+            return Err(format!("not a person: subject: {subject}"));
+        }
+        self.refresh(now_ms);
+        let (Some(grant), Some(book)) = (self.view.newest.get(subject), self.view.book.as_ref())
+        else {
+            return Ok(BTreeSet::new());
+        };
+        if grant.revokes() || !grant.live_at(now_ms) {
+            return Ok(BTreeSet::new());
+        }
+        Ok(grant
+            .roles
+            .iter()
+            .filter(|role| person_role(role, Some(book)))
+            .cloned()
+            .collect())
+    }
+
+    /// The latest `notAfter` of every grant this index holds for a subject, from any signer,
+    /// counted or not (Java `WarrantsIndex.heldUntil`): how long a revocation of the subject must
+    /// be kept (SPEC §7.5a draft *Revocations*), so a replica that joins later never
+    /// finds the revoked grant without its revocation. `None` when it holds no grant for it.
+    pub fn held_until(&self, subject: &str) -> Option<Instant> {
+        self.grants
+            .get(subject)?
+            .values()
+            .flatten()
+            .map(|grant| grant.not_after)
+            .max()
     }
 
     /// Every subject's newest counted grant.

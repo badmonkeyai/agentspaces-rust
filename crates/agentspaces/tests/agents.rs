@@ -1235,7 +1235,7 @@ async fn a_refused_call_fails_at_once_with_the_refusal() {
     bound.stop(Duration::from_secs(5)).await;
 }
 
-/// SPEC §10.6 step tags (srad/springai-callback-updates.md SCU-S-10): a worker's answer also carries its
+/// SPEC §10.6 step tags: a worker's answer also carries its
 /// input's `aspace.correlation` and `aspace.input`, so a resumed caller finds an earlier attempt's answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_workers_answer_carries_its_inputs_step_tags() {

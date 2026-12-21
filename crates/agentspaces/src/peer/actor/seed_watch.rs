@@ -131,7 +131,7 @@ pub(super) struct SeedWatch {
     /// link on the monotonic clock (the wake already started the redial table over).
     pub(super) woke: bool,
     /// A redial is up and its seed has not yet been sent this peer's stream hashes (dial-only;
-    /// srad/durable-spaces.md section 3.5). Not forgotten by [`SeedWatch::reset`].
+    /// SPEC §5.2). Not forgotten by [`SeedWatch::reset`].
     pub(super) probe_hashes: bool,
 }
 
@@ -211,7 +211,7 @@ impl Actor {
     }
 
     /// After a redial, the first frame the seed addresses to this dial-only peer is answered by
-    /// one `PING` carrying this peer's stream hashes (srad/durable-spaces.md section 3.5, DS-09):
+    /// one `PING` carrying this peer's stream hashes (SPEC §5.2):
     /// the seed's introduction of this peer went out first on the same link, and a seed whose
     /// rounds have backed off starts a targeted round with a prober whose hashes differ, so it
     /// pulls what this peer held while it was away rather than waiting for its random partner.
@@ -1106,7 +1106,7 @@ mod tests {
         drop(raw);
     }
 
-    /// DS-09 (srad/durable-spaces.md section 3.5): after a redial, the first frame the seed
+    /// SPEC §5.2 probes: after a redial, the first frame the seed
     /// addresses to a dial-only peer draws one PING carrying the peer's stream hashes, so a seed
     /// that lost what the peer holds pulls it; later frames draw none, and a first link none.
     #[tokio::test(start_paused = true)]

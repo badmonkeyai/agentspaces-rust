@@ -30,8 +30,9 @@ use crate::time;
 
 use super::permission::{self, Fields, Permission, key_order, valid_space};
 use super::{
-    MAX_DRIFT_MILLIS, MAX_GRANT_LIFETIME_MILLIS, Posture, SIGNING_LABEL, SPACE, is_agent_subject,
-    is_delegation_subject, is_peer_subject, is_subject, valid_role_name,
+    MAX_DRIFT_MILLIS, MAX_GRANT_LIFETIME_MILLIS, Posture, Role, SIGNING_LABEL, SPACE,
+    is_agent_subject, is_delegation_subject, is_peer_subject, is_person_subject, is_subject,
+    valid_role_name,
 };
 
 /// The most officers a book lists.
@@ -621,7 +622,7 @@ impl RoleGrant {
         }
         if !is_subject(subject) {
             return Err(format!(
-                "grant.subject is peer:<PeerID>, agent:<AgentID> or delegation:<sha-256 hex>: {subject}"
+                "grant.subject is peer:<PeerID>, agent:<AgentID>, delegation:<sha-256 hex> or person:<sha-256 hex>: {subject}"
             ));
         }
         if roles.len() > MAX_GRANT_ROLES {
@@ -639,6 +640,13 @@ impl RoleGrant {
         }
         if roles.iter().any(|r| r == "officer") && is_delegation_subject(subject) {
             return Err("an officer is a peer: or agent: subject, never a delegation".to_owned());
+        }
+        if is_person_subject(subject)
+            && let Some(role) = roles.iter().find(|r| Role::parse(r).is_some())
+        {
+            return Err(format!(
+                "a person: subject names custom roles only, never {role}"
+            ));
         }
         if book < 0 {
             return Err(format!("grant.book is at least 0: {book}"));

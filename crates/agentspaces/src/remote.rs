@@ -110,7 +110,7 @@ pub const MAX_CARD_TEXT: usize = 500;
 pub const REPLY_TAG: &str = "aspace.reply";
 
 /// The tag naming a call's step (`<run>/<path>/<attempt>`), which a worker carries onto its answer so a resumed
-/// caller finds an earlier attempt's answer (SPEC §10.6; srad/springai-callback-updates.md SCU-S-10).
+/// caller finds an earlier attempt's answer (SPEC §10.6).
 pub const CORRELATION_TAG: &str = "aspace.correlation";
 
 /// The tag carrying the SHA-256 of a call's input, which a worker carries onto its answer.

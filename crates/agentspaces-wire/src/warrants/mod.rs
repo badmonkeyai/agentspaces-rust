@@ -27,7 +27,12 @@
 //! - [`grant_refusal`], [`book_refusal_after`]: the signer rules by [`Standing`] (a steward never
 //!   grants `officer` or itself, signs no book with a [`sensitive`] permission, and keeps the
 //!   officers and the delegation keys of the book it supersedes).
-//! - [`hint`], [`read_hint`]: the `aspace:roles` value (1 to 4 signed grants, 2 KiB).
+//! - [`hint`], [`read_hint`]: the `aspace:roles` value (1 to 4 signed grants, 2 KiB, never a
+//!   `person:` grant).
+//! - [`person_subject`], [`is_person_subject`], [`person_role`]: the `person:<sha-256 hex>`
+//!   subject (SPEC §7.5a draft *Person subjects*, 2026-12-20), looked up only through
+//!   [`WarrantsIndex::person_roles`]; it names custom roles without permissions, and no agent,
+//!   peer or delegation is ever judged under it.
 //! - [`proven_delegation`]: the `delegation:<hash>` subject a delegated credential proves for
 //!   its holder (AZ-J-09), with the delegation's expiry and its signer (D25).
 //! - [`WarrantsIndex`]: one replica's view of a group's books and grants, standing rooted at the
@@ -39,8 +44,7 @@
 //!   attach refusal ([`refuses_attach`]) and the per-agent reads ([`reads_all`], [`reads_any`],
 //!   [`admits_read`], [`explain_read`]).
 //!
-//! Four behaviours the owner accepted as built (srad/authorization.md D31, §10.8 items 1, 2, 4 and 5), the
-//! same in Java and every client:
+//! Four behaviours, the same in Java and every client:
 //!
 //! 1. Only a forgery strikes. A book or grant in `warrants` that does not verify, names another group, or
 //!    was written by a peer other than its signer can never count: it is dropped and counted `forged` (Java
@@ -134,6 +138,10 @@ pub const PEER_PREFIX: &str = "peer:";
 pub const AGENT_PREFIX: &str = "agent:";
 /// The prefix of a delegation subject.
 pub const DELEGATION_PREFIX: &str = "delegation:";
+/// The prefix of a person subject (SPEC §7.5a draft *Person subjects*, 2026-12-20; Java
+/// `WarrantRules.PERSON_PREFIX`): `person:` and the SHA-256, in lower-case hex, of the UTF-8 text
+/// `issuer|sub`. Looked up only: a person never acts on the fabric, so no agent is judged under it.
+pub const PERSON_PREFIX: &str = "person:";
 
 /// The four built-in roles (Java `Role`). A group cannot redefine them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -438,7 +446,8 @@ pub fn sensitive(permission: &Permission, book: &RoleBook) -> bool {
 }
 
 /// The `aspace:roles` hint value (Java `WarrantRules.hint`): base64url without padding of the
-/// canonical CBOR array of 1 to [`MAX_HINT_GRANTS`] signed grants, at most [`MAX_HINT_BYTES`].
+/// canonical CBOR array of 1 to [`MAX_HINT_GRANTS`] signed grants, at most [`MAX_HINT_BYTES`],
+/// never a `person:` grant (SPEC §7.5a *The join hook*).
 pub fn hint(grants: &[RoleGrant]) -> Result<String, String> {
     if grants.is_empty() || grants.len() > MAX_HINT_GRANTS {
         return Err(format!(
@@ -448,6 +457,9 @@ pub fn hint(grants: &[RoleGrant]) -> Result<String, String> {
     }
     if grants.iter().any(|g| g.sig.is_none()) {
         return Err("the roles hint carries signed grants only".to_owned());
+    }
+    if grants.iter().any(|g| is_person_subject(&g.subject)) {
+        return Err("the roles hint never carries a person: grant".to_owned());
     }
     let bytes = cbor::encode(&Value::Array(
         grants.iter().map(RoleGrant::to_value).collect(),
@@ -461,7 +473,8 @@ pub fn hint(grants: &[RoleGrant]) -> Result<String, String> {
     Ok(base64url_encode(&bytes))
 }
 
-/// Reads an `aspace:roles` hint value strictly (Java `WarrantRules.readHint`).
+/// Reads an `aspace:roles` hint value strictly (Java `WarrantRules.readHint`): a hint that
+/// carries a `person:` grant is refused.
 pub fn read_hint(value: &str) -> Result<Vec<RoleGrant>, String> {
     if value.contains('=') {
         return Err("the roles hint is unpadded base64url".to_owned());
@@ -488,6 +501,9 @@ pub fn read_hint(value: &str) -> Result<Vec<RoleGrant>, String> {
     }
     if grants.iter().any(|g| g.sig.is_none()) {
         return Err("the roles hint carries signed grants only".to_owned());
+    }
+    if grants.iter().any(|g| is_person_subject(&g.subject)) {
+        return Err("the roles hint never carries a person: grant".to_owned());
     }
     Ok(grants)
 }
@@ -548,6 +564,25 @@ pub fn delegation_subject(hash: &[u8; 32]) -> String {
     format!("{DELEGATION_PREFIX}{hex}")
 }
 
+/// The subject that names a person by the pair a trusted door proved (Java
+/// `WarrantRules.personSubject`): `person:` and the SHA-256 hex of the UTF-8 text `issuer|sub`, so
+/// no name or email reaches the replicated `warrants` space. Refuses an empty issuer or sub.
+pub fn person_subject(issuer: &str, sub: &str) -> Result<String, String> {
+    if issuer.is_empty() {
+        return Err("a person subject needs an issuer".to_owned());
+    }
+    if sub.is_empty() {
+        return Err("a person subject needs a sub".to_owned());
+    }
+    let hash = crypto::port().sha256(format!("{issuer}|{sub}").as_bytes());
+    let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(format!("{PERSON_PREFIX}{hex}"))
+}
+
+fn sha256_hex_form(hex: &str) -> bool {
+    hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn peer_id_form(text: &str) -> bool {
     let mut chars = text.chars();
     chars.next() == Some('z')
@@ -578,14 +613,38 @@ pub fn is_agent_subject(subject: &str) -> bool {
 
 /// Whether the text is `delegation:<64 lower-case hex>`.
 pub fn is_delegation_subject(subject: &str) -> bool {
-    subject.strip_prefix(DELEGATION_PREFIX).is_some_and(|hex| {
-        hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    })
+    subject
+        .strip_prefix(DELEGATION_PREFIX)
+        .is_some_and(sha256_hex_form)
 }
 
-/// Whether the text is a subject of one of the three forms.
+/// Whether the text is `person:<64 lower-case hex>` (Java `WarrantRules.isPersonSubject`): a
+/// subject that is looked up only, names custom roles only, and never acts, signs or rides the
+/// `aspace:roles` hint.
+pub fn is_person_subject(subject: &str) -> bool {
+    subject
+        .strip_prefix(PERSON_PREFIX)
+        .is_some_and(sha256_hex_form)
+}
+
+/// Whether the text is a subject of one of the four forms.
 pub fn is_subject(subject: &str) -> bool {
-    is_peer_subject(subject) || is_agent_subject(subject) || is_delegation_subject(subject)
+    is_peer_subject(subject)
+        || is_agent_subject(subject)
+        || is_delegation_subject(subject)
+        || is_person_subject(subject)
+}
+
+/// Whether a person grant's role counts under a book (SPEC §7.5a draft; Java
+/// `WarrantRules.personRole`): the book defines it as a custom role that carries no permission.
+/// A built-in role never does (a person grant naming one is undecodable), and a role that
+/// carries a permission never counts for a person, whatever book named it when the grant was
+/// signed. `None` (no counted book yet) counts no role.
+pub fn person_role(role: &str, book: Option<&RoleBook>) -> bool {
+    Role::parse(role).is_none()
+        && book
+            .and_then(|book| book.role(role))
+            .is_some_and(|custom| custom.grants.is_empty())
 }
 
 /// Whether a subject names the peer or one of its agents.

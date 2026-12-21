@@ -13,8 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A warranted group of Rust peers over the in-memory network (SPEC §7.5a; srad/authorization.md
-//! AZ-G-07, AZ-J-08): the founder's hub writes the role book; an honest member advertises
+//! A warranted group of Rust peers over the in-memory network (SPEC §7.5a):
+//! the founder's hub writes the role book; an honest member advertises
 //! `wire.authz=1`, carries its launcher's grant under `aspace:roles`, and is refused locally a
 //! write into a `closed` space; a spoiler that skips its own check writes there anyway and no
 //! honest replica holds it (PREVENTED), while its write to a `guarded` space lands; a write

@@ -552,7 +552,7 @@ pub struct PeerCounters {
     pub seed_pings: u64,
     /// Probes carrying this peer's stream hashes sent to its seed after a reconnect, one per
     /// reconnect of a dial-only peer, so a seed missing what this peer holds pulls it at once
-    /// (srad/durable-spaces.md section 3.5).
+    /// (SPEC §5.2).
     pub reconnect_probes: u64,
     /// The [`PeerCounters::seed_pings`] sent on a wake with the link up (on a wall step's wake,
     /// none when a PING already waited for its answer: it became the wake's; a late wake always

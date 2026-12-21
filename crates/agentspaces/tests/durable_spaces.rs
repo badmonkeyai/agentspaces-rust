@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A space's durable copy (srad/durable-spaces.md section 3.1; Java `ReplicatedSpace.exportState`
+//! A space's durable copy (a saved copy, SPEC §7.3; Java `ReplicatedSpace.exportState`
 //! and `importState`): `Peer::export_space` then `Peer::import_space` into a fresh peer, on a
 //! network of its own so nothing reaches it but the copy, brings back what was held; a changed
 //! entry is refused and the others kept; an entry whose lease ended meanwhile stays gone.

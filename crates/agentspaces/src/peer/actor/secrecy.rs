@@ -14,7 +14,7 @@
 // limitations under the License.
 
 //! Read secrecy for `closed` spaces on the actor (SPEC §7.5a *Read secrecy*, §5.3 *Gated
-//! streams*; srad/authorization.md D29, AZ-E-04), the Rust counterpart of the D29 parts of
+//! streams*), the Rust counterpart of the read-secrecy parts of
 //! Java's `GossipBus` (`servingTo`, `streamGate`, `mayRelay`, `servesPayload`, the counted
 //! kinds), `ReplicatedSpace` (`servingTo`, `dropBox`, `acknowledgementsFor`, `writerStates`) and
 //! `PeerNode.sendViaRelay`.

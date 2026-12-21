@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Takes heard before their entry (srad/authorization.md D50): a claim on an entry a replica does
+//! Takes heard before their entry (SPEC §7.5a): a claim on an entry a replica does
 //! not hold is judged by the entry's real writer, which only the record names, so it waits here
 //! until the record arrives (Java `ReplicatedSpace.pendingClaims`).
 

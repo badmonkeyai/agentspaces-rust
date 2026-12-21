@@ -13,8 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A warranted group's warrants on this peer (SPEC §7.5a; srad/authorization.md AZ-G-07,
-//! AZ-J-08), the Rust counterpart of Java's `GroupWarrants` and `WarrantsAdmission` over the
+//! A warranted group's warrants on this peer (SPEC §7.5a), the Rust
+//! counterpart of Java's `GroupWarrants` and `WarrantsAdmission` over the
 //! sans-IO [`WarrantsIndex`]:
 //!
 //! - *The hints.* The peer advertises `wire.authz=1` and carries under `aspace:roles` the
@@ -69,7 +69,8 @@ const MAX_REMEMBERED_REFUSALS: usize = 2 * 8192;
 
 /// The warrants of the one warranted group a peer is in.
 pub(in crate::peer) struct WarrantsState {
-    /// The grants the configuration handed this peer before it joined (AZ-J-02).
+    /// The grants the configuration handed this peer before it joined (AZ-J-02), but a
+    /// `person:` grant, which never rides the `aspace:roles` hint.
     sourced: Vec<RoleGrant>,
     /// The hint keys whose values are delegated credentials: `aspace:join` first.
     credential_hints: Vec<String>,
@@ -103,8 +104,14 @@ impl WarrantsState {
                 credential_hints.push(key);
             }
         }
+        // a person: grant never rides the roles hint (SPEC §7.5a draft, *The join hook*)
+        let sourced = config
+            .grants
+            .into_iter()
+            .filter(|g| !warrants::is_person_subject(&g.subject))
+            .collect();
         WarrantsState {
-            sourced: config.grants,
+            sourced,
             credential_hints,
             index: None,
             seen: 0,
@@ -475,6 +482,112 @@ impl Actor {
         if self.link.is_some() || self.hub.listening {
             self.introduce();
         }
+    }
+
+    // ----------------------------------------------------------------------------- signing
+
+    /// Writes a book or grant this peer signed into `warrants` (Java `GroupWarrants.writeBook`,
+    /// `grant` and `revoke`): a book under its 365-day lease, a grant under a lease that ends at
+    /// its `notAfter`. A revocation's lease reaches the latest `notAfter` this replica holds for
+    /// the subject (SPEC §7.5a draft *Revocations*), so a replica that joins later never finds
+    /// the revoked grant alone. A `person:` grant naming a role the counted book gives
+    /// permissions is refused (SPEC §7.5a draft *Person subjects*). Answers the entry's id.
+    pub(in crate::peer) fn warrants_write(
+        &mut self,
+        record: &WarrantsRecord,
+    ) -> Result<String, PeerError> {
+        let now = self.now();
+        let (type_name, payload, lease) = match record {
+            WarrantsRecord::Book(book) => (
+                warrants::BOOK_TYPE,
+                book.to_value(),
+                warrants::BOOK_LEASE_MILLIS,
+            ),
+            WarrantsRecord::Grant(grant) => {
+                let index = self
+                    .warrants
+                    .as_mut()
+                    .and_then(|state| state.index.as_mut());
+                let mut kept = grant.not_after.millis();
+                if let Some(index) = index {
+                    if warrants::is_person_subject(&grant.subject) {
+                        refuse_permission_bearing(index, &grant.subject, &grant.roles, now)?;
+                    }
+                    if grant.revokes()
+                        && let Some(held) = index.held_until(&grant.subject)
+                    {
+                        kept = kept.max(held.millis());
+                    }
+                }
+                (
+                    warrants::GRANT_TYPE,
+                    grant.to_value(),
+                    kept.saturating_sub(now).max(1),
+                )
+            }
+        };
+        self.write_entry(
+            warrants::SPACE,
+            type_name,
+            &payload,
+            lease,
+            &Map::new(),
+            None,
+        )
+    }
+
+    /// Signs a grant with this peer's key and writes it into `warrants` as the subject's newest
+    /// version (Java `GroupWarrants.grant`): `roles` empty revokes; `lifetime_ms` from now, at
+    /// most 30 days. A revocation lives at least `lifetime_ms` and until the latest `notAfter`
+    /// held for the subject, at most 30 days (SPEC §7.5a draft *Revocations*). A `person:`
+    /// subject takes custom roles without permissions only. Answers the signed grant.
+    pub(in crate::peer) fn warrants_grant(
+        &mut self,
+        subject: &str,
+        roles: Vec<String>,
+        lifetime_ms: i64,
+    ) -> Result<RoleGrant, PeerError> {
+        let now = self.now();
+        let group = self.group.clone();
+        let index = self
+            .warrants
+            .as_mut()
+            .and_then(|state| state.index.as_mut())
+            .ok_or_else(|| {
+                PeerError::InvalidArgument("the group's warrants are not bound".to_owned())
+            })?;
+        if warrants::is_person_subject(subject) {
+            refuse_permission_bearing(index, subject, &roles, now)?;
+        }
+        let version = index.grant(subject, now).map_or(0, |g| g.version) + 1;
+        let book = index.book_version(now);
+        let at = warrants::Instant::from_millis(now);
+        let mut not_after = at.plus_millis(lifetime_ms);
+        if roles.is_empty()
+            && let Some(held) = index.held_until(subject)
+            && held > not_after
+        {
+            // SPEC §7.5a draft *Revocations*: a revocation is kept until every grant it revokes
+            // would have expired, at most the record's own 30-day bound (its lease reaches `held`)
+            not_after = held.min(at.plus_millis(warrants::MAX_GRANT_LIFETIME_MILLIS));
+        }
+        let grant = RoleGrant::new(
+            &group,
+            subject,
+            roles,
+            book,
+            version,
+            &format!("{now}:0:{}", self.peer_id),
+            at,
+            not_after,
+            &self.peer_id,
+            self.identity.public_raw(),
+            None,
+        )
+        .map_err(PeerError::InvalidArgument)?
+        .signed(&self.identity);
+        self.warrants_write(&WarrantsRecord::Grant(grant.clone()))?;
+        Ok(grant)
     }
 
     // ----------------------------------------------------------------------------- judging
@@ -1032,6 +1145,34 @@ fn coarse(
     })
 }
 
+/// A `person:` grant names custom roles only (SPEC §7.5a draft *Person subjects*; Java
+/// `GroupWarrants.refusePermissionBearing`): the signer refuses a role the counted book gives
+/// permissions, since a person never acts on the fabric. A built-in role is refused by the record
+/// itself.
+fn refuse_permission_bearing(
+    index: &mut WarrantsIndex,
+    subject: &str,
+    roles: &[String],
+    now: i64,
+) -> Result<(), PeerError> {
+    let Some(book) = index.book(now) else {
+        return Ok(());
+    };
+    for role in roles {
+        if let Some(custom) = book.role(role)
+            && !custom.grants.is_empty()
+        {
+            return Err(PeerError::InvalidArgument(format!(
+                "a person: grant names custom roles without permissions only; {role} carries {} \
+                 permission(s) in book v{} ({subject})",
+                custom.grants.len(),
+                book.version
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Java `WarrantsAdmission.admitsWarrants`: a book or grant written into `warrants` counts by
 /// its signer's standing and is offered to the index; anything else there needs officer.
 fn admits_warrants(
@@ -1179,7 +1320,7 @@ mod tests {
         records::signed_claim(&claim, &taker.identity, None).unwrap()
     }
 
-    /// D50 (srad/authorization.md §6.8, 2026-12-11): a replica hears two takes of an entry before
+    /// Takes heard before their entry (SPEC §7.5a): a replica hears two takes of an entry before
     /// the entry, as an anti-entropy batch after a partition brings them (claims before states).
     /// Neither is judged while the entry is unknown: both wait, acknowledged. When the record
     /// arrives each is judged by the entry's real writer: the owner's take of its own entry lands
@@ -1297,7 +1438,7 @@ mod tests {
         .signed(founder)
     }
 
-    /// D65 (srad/authorization.md, 2026-12-15): `jobs` is `closed` and a `writer` writes and
+    /// An act's own time (SPEC §7.5a): `jobs` is `closed` and a `writer` writes and
     /// takes in it. The founder ends the owner's `writer` grant at `end` by writing it again with
     /// `notAfter` = `end`. A replica that hears the owner's work only after `end` still merges
     /// the entries and the take stamped before `end`, judged at the record's `issued` and the
@@ -1462,5 +1603,221 @@ mod tests {
             "after a revocation an entry stamped while the grant was live is refused"
         );
         assert_eq!(refused(&replica), 3);
+    }
+
+    const T0: i64 = 1_900_000_000_000;
+    const DAY: i64 = 24 * 3_600_000;
+
+    /// A founder actor on a pinned clock at `T0`, bound to an index rooted at itself whose book
+    /// defines `analyst` (no permission) and `worker` (takes jobs), with `config`'s grants.
+    fn person_founder(config: WarrantsConfig) -> (Actor, crate::clock::ManualClock, RoleBook) {
+        use crate::clock::ManualClock;
+        use agentspaces_wire::warrants::{CustomRole, Permission, SpaceRule};
+        let (mut founder, ..) = test_actor();
+        let clock = ManualClock::new(T0);
+        founder.clock = std::sync::Arc::new(clock.clone());
+        let book = RoleBook::new(
+            "zGroup",
+            1,
+            &format!("{T0}:0:{}", founder.peer_id),
+            Posture::Guarded,
+            Vec::new(),
+            vec![
+                (
+                    "analyst".to_owned(),
+                    CustomRole::new("Acknowledges alerts", Vec::new()).unwrap(),
+                ),
+                (
+                    "worker".to_owned(),
+                    CustomRole::new(
+                        "Takes jobs",
+                        vec![Permission::parse("take jobs any").unwrap()],
+                    )
+                    .unwrap(),
+                ),
+            ],
+            vec![(
+                "jobs".to_owned(),
+                SpaceRule::new(Posture::Guarded, None).unwrap(),
+            )],
+            None,
+            founder.identity.peer_id(),
+            founder.identity.public_raw(),
+            None,
+        )
+        .unwrap()
+        .signed(&founder.identity);
+        let mut index = WarrantsIndex::new("zGroup", founder.identity.peer_id());
+        index.offer_book(&book, T0);
+        let mut state = WarrantsState::new(config);
+        state.bind_for_test(index);
+        founder.warrants = Some(state);
+        (founder, clock, book)
+    }
+
+    /// SPEC §7.5a draft *Person subjects* (Java `WarrantedSpaceTest
+    /// .aPersonGrantIsWrittenRenewedAndLookedUpButNeverHinted`): the signer writes a `person:`
+    /// grant naming a custom role without permission and refuses one naming a role the book gives
+    /// permissions; the grant is looked up, and neither the advertised `aspace:roles` hint nor the
+    /// starting one carries a configured person grant.
+    #[tokio::test]
+    async fn a_person_grant_is_written_and_looked_up_but_never_hinted() {
+        let other = Identity::generate().unwrap();
+        let signer = Identity::generate().unwrap();
+        let grant_from = |subject: &str| {
+            RoleGrant::new(
+                "zGroup",
+                subject,
+                vec!["analyst".to_owned()],
+                1,
+                1,
+                &format!("{T0}:0:{}", signer.peer_id()),
+                warrants::Instant::from_millis(T0),
+                warrants::Instant::from_millis(T0 + DAY),
+                signer.peer_id(),
+                signer.public_raw(),
+                None,
+            )
+            .unwrap()
+            .signed(&signer)
+        };
+        let ana = warrants::person_subject("https://idp.example.org", "ana").unwrap();
+        let peer_grant = grant_from(&warrants::peer_subject(other.peer_id()));
+        let mut config = WarrantsConfig::new();
+        config.grants = vec![grant_from(&ana), peer_grant.clone()];
+        let mut started = Map::new();
+        super::super::with_warrants_hints(&mut started, &config);
+        let (mut founder, ..) = person_founder(config);
+        founder.warrants_republish();
+        for (which, hints) in [
+            ("starting", &started),
+            ("advertised", &founder.resource_hints),
+        ] {
+            let value = hints
+                .get(warrants::ROLES_HINT)
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("the {which} hint carries the peer grant"));
+            assert_eq!(
+                warrants::read_hint(value).unwrap(),
+                std::slice::from_ref(&peer_grant),
+                "the {which} hint carries no person grant"
+            );
+        }
+
+        let written = founder
+            .warrants_grant(&ana, vec!["analyst".to_owned()], DAY)
+            .expect("a custom role without permission");
+        assert_eq!(written.subject, ana);
+        let looked_up = founder
+            .with_warrants(|index, now| index.person_roles(&ana, now).unwrap())
+            .unwrap();
+        assert_eq!(looked_up.into_iter().collect::<Vec<_>>(), ["analyst"]);
+        let refused = founder
+            .warrants_grant(&ana, vec!["worker".to_owned()], DAY)
+            .expect_err("a role that carries permissions");
+        assert!(
+            refused
+                .to_string()
+                .contains("custom roles without permissions"),
+            "{refused}"
+        );
+        assert!(
+            founder
+                .warrants_grant(&ana, vec!["member".to_owned()], DAY)
+                .is_err(),
+            "a built-in role"
+        );
+    }
+
+    /// SPEC §7.5a draft *Revocations* (Java `WarrantedSpaceTest
+    /// .aRevocationIsKeptUntilTheRevokedGrantWouldHaveExpired`): a revocation's `notAfter` and its
+    /// entry's lease reach the latest `notAfter` held for the subject, so a fresh replica fed only
+    /// the entries whose lease is still live counts the revocation at day 29 and holds neither the
+    /// 30-day grant nor its revocation at day 31. A short grant's revocation lives 7 days.
+    #[tokio::test]
+    async fn a_revocation_is_kept_until_the_revoked_grant_would_have_expired() {
+        let (mut founder, clock, _) = person_founder(WarrantsConfig::new());
+        let ana = warrants::person_subject("https://idp.example.org", "ana").unwrap();
+        let other = warrants::peer_subject(Identity::generate().unwrap().peer_id());
+        let subjects = [ana.clone(), other];
+        let analyst = || vec!["analyst".to_owned()];
+        let grants: Vec<RoleGrant> = subjects
+            .iter()
+            .map(|s| {
+                founder
+                    .warrants_grant(s, analyst(), warrants::MAX_GRANT_LIFETIME_MILLIS)
+                    .unwrap()
+            })
+            .collect();
+        clock.advance(60_000);
+        for (subject, grant) in subjects.iter().zip(&grants) {
+            let revocation = founder
+                .warrants_grant(subject, Vec::new(), warrants::DEFAULT_GRANT_LIFETIME_MILLIS)
+                .unwrap();
+            assert!(revocation.revokes());
+            assert!(
+                revocation.not_after >= grant.not_after,
+                "it lives as long as the grant it revokes"
+            );
+            assert!(
+                revocation.not_after
+                    <= revocation
+                        .not_before
+                        .plus_millis(warrants::MAX_GRANT_LIFETIME_MILLIS)
+            );
+        }
+        let short = warrants::peer_subject(Identity::generate().unwrap().peer_id());
+        founder.warrants_grant(&short, analyst(), DAY).unwrap();
+        let revoked = founder
+            .warrants_grant(&short, Vec::new(), warrants::DEFAULT_GRANT_LIFETIME_MILLIS)
+            .unwrap();
+        assert_eq!(
+            revoked.not_after.millis() - founder.now(),
+            warrants::DEFAULT_GRANT_LIFETIME_MILLIS,
+            "at least 7 days"
+        );
+
+        let fresh = |founder: &Actor, at: i64| {
+            let mut replica = WarrantsIndex::new("zGroup", founder.identity.peer_id());
+            for state in founder.space_states(warrants::SPACE) {
+                let expires = state
+                    .get("leaseValue")
+                    .and_then(|lease| lease.get("expiresAtMillis"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let record = state.get("record").and_then(Value::as_map).unwrap();
+                let kind = record.get("type").and_then(Value::as_str).unwrap();
+                let payload = record.get("payload").and_then(Value::as_bytes).unwrap();
+                if expires > at {
+                    match WarrantsRecord::read(kind, payload) {
+                        Some(WarrantsRecord::Book(book)) => {
+                            replica.offer_book(&book, at);
+                        }
+                        Some(WarrantsRecord::Grant(grant)) => {
+                            replica.offer_grant(&grant, at, true);
+                        }
+                        None => panic!("a warrants record"),
+                    }
+                }
+            }
+            replica
+        };
+        let day29 = T0 + 29 * DAY;
+        let mut replica = fresh(&founder, day29);
+        for subject in &subjects {
+            assert!(
+                replica.grant(subject, day29).is_some_and(|g| g.revokes()),
+                "day 29: the fresh replica counts the revocation of {subject}"
+            );
+        }
+        assert!(replica.person_roles(&ana, day29).unwrap().is_empty());
+        let day31 = T0 + 31 * DAY;
+        let mut replica = fresh(&founder, day31);
+        for subject in &subjects {
+            assert!(
+                replica.grant(subject, day31).is_none(),
+                "day 31: both lapsed for {subject}"
+            );
+        }
     }
 }

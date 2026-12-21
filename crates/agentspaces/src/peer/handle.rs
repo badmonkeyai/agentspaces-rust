@@ -455,7 +455,7 @@ impl Peer {
             .unwrap_or_default()
     }
 
-    /// A space's whole state, for a durable copy (srad/durable-spaces.md section 3.1; Java
+    /// A space's whole state, for a durable copy (a saved copy, SPEC §7.3; Java
     /// `ReplicatedSpace.exportState`): the sync delta an empty replica would pull, every held
     /// entry's signed state and every live claim. `None` when the peer does not hold the space.
     pub async fn export_space(&self, space: &str) -> Option<Vec<u8>> {
@@ -591,29 +591,48 @@ impl Peer {
 
     /// Writes a signed role book or grant this peer signed into the group's `warrants` space
     /// (Java `GroupWarrants.writeBook` and `grant`): a book under its 365-day lease, a grant
-    /// under a lease that ends at its `notAfter`. Its signer must be this peer (a signer writes
-    /// its own records) with the standing its rules need, or the write is refused here
-    /// ([`PeerError::NotAdmitted`]). Answers the entry's id.
+    /// under a lease that ends at its `notAfter`, a revocation's at the latest `notAfter` held for
+    /// its subject (SPEC §7.5a draft *Revocations*). Its signer must be this peer (a signer
+    /// writes its own records) with the standing its rules need, or the write is refused here
+    /// ([`PeerError::NotAdmitted`]); a `person:` grant naming a role the counted book gives
+    /// permissions is refused ([`PeerError::InvalidArgument`]). Answers the entry's id.
     pub async fn write_warrant(
         &self,
         record: agentspaces_wire::warrants::WarrantsRecord,
     ) -> Result<String, PeerError> {
-        use agentspaces_wire::warrants::{self, WarrantsRecord};
-        let now = self.clock.now_ms();
-        let (type_name, payload, lease) = match &record {
-            WarrantsRecord::Book(book) => (
-                warrants::BOOK_TYPE,
-                book.to_value(),
-                warrants::BOOK_LEASE_MILLIS,
-            ),
-            WarrantsRecord::Grant(grant) => (
-                warrants::GRANT_TYPE,
-                grant.to_value(),
-                grant.not_after.millis().saturating_sub(now).max(1),
-            ),
-        };
-        self.write_entry(warrants::SPACE, type_name, payload, lease, Map::new(), None)
-            .await
+        self.call(move |actor| actor.warrants_write(&record))
+            .await?
+    }
+
+    /// Signs a grant of `roles` to `subject` with this peer's key and writes it into `warrants`
+    /// as the subject's newest version (Java `GroupWarrants.grant`): `lifetime_ms` from now, at
+    /// most 30 days; no roles revokes ([`Self::revoke`]). A `person:` subject
+    /// ([`person_subject`](agentspaces_wire::warrants::person_subject)) takes custom roles
+    /// without permissions only. Answers the signed grant.
+    pub async fn grant(
+        &self,
+        subject: &str,
+        roles: Vec<String>,
+        lifetime_ms: i64,
+    ) -> Result<agentspaces_wire::warrants::RoleGrant, PeerError> {
+        let subject = subject.to_owned();
+        self.call(move |actor| actor.warrants_grant(&subject, roles, lifetime_ms))
+            .await?
+    }
+
+    /// Revokes a subject's roles (Java `GroupWarrants.revoke`): a newer grant naming none, kept
+    /// for 7 days or until the latest grant held for the subject would have expired, whichever
+    /// is later, at most 30 days (SPEC §7.5a draft *Revocations*).
+    pub async fn revoke(
+        &self,
+        subject: &str,
+    ) -> Result<agentspaces_wire::warrants::RoleGrant, PeerError> {
+        self.grant(
+            subject,
+            Vec::new(),
+            agentspaces_wire::warrants::DEFAULT_GRANT_LIFETIME_MILLIS,
+        )
+        .await
     }
 
     /// How this peer serves `space`'s stream to the member `peer` now (SPEC §7.5a *Read

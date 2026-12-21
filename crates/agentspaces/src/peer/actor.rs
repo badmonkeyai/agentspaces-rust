@@ -2408,7 +2408,7 @@ impl Actor {
     }
 
     /// A space's whole state as its sync delta, what an empty replica would pull: every held
-    /// entry's signed state and every live claim (srad/durable-spaces.md section 3.1). `None`
+    /// entry's signed state and every live claim (a saved copy, SPEC §7.3). `None`
     /// when this peer does not hold the space; empty bytes when it holds nothing in it.
     pub(super) fn export_space(&self, space: &str) -> Option<Vec<u8>> {
         if !self.spaces.contains(space) {
@@ -3502,11 +3502,17 @@ fn fits_a_frame(body: &[u8]) -> Result<(), PeerError> {
 }
 
 /// The hints a member of a warranted group starts with (SPEC §7.5a): `wire.authz=1`, and the
-/// grants it was handed before it joined under `aspace:roles`, newest first, as many as fit.
+/// grants it was handed before it joined under `aspace:roles`, newest first, as many as fit,
+/// never a `person:` grant (*The join hook*; Java `GroupWarrants.prepare`).
 fn with_warrants_hints(hints: &mut Map, config: &crate::peer::WarrantsConfig) {
     use agentspaces_wire::warrants;
     hints.insert(warrants::AUTHZ_HINT, warrants::AUTHZ_HINT_VALUE);
-    let mut grants = config.grants.clone();
+    let mut grants: Vec<warrants::RoleGrant> = config
+        .grants
+        .iter()
+        .filter(|g| !warrants::is_person_subject(&g.subject))
+        .cloned()
+        .collect();
     grants.sort_by(|a, b| warrants::RoleGrant::newest_order(b, a));
     let carried = warrants::fit_hint(&grants);
     if let Ok(value) = warrants::hint(&carried) {

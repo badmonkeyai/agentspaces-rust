@@ -173,7 +173,10 @@ fn every_command_help_carries_examples() {
         assert!(help.contains(part), "{part:?} missing from --help");
     }
     let version = run(&scratch, &["--version"]);
-    assert!(String::from_utf8_lossy(&version.stdout).starts_with("aspace 0.5.0"));
+    assert!(
+        String::from_utf8_lossy(&version.stdout)
+            .starts_with(concat!("aspace ", env!("CARGO_PKG_VERSION")))
+    );
 }
 
 #[test]
