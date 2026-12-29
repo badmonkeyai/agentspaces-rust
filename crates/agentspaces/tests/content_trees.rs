@@ -178,3 +178,24 @@ async fn a_release_withdraws_the_holding() {
     assert!(alice_nodes.has(&root), "the nodes stay in the store");
 }
 
+
+/// A blob of one chunk (its root is the raw chunk) is held and fetched like any tree: the harness file history
+/// writes most source files as one chunk (harness-file-history, 2026-12-28).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_one_chunk_blob_is_held_and_fetched() {
+    let net = Net::start().await;
+    let (alice, alice_nodes) = net.member().await;
+    let (bob, bob_nodes) = net.member().await;
+    let data = bytes(12_000, 9);
+    let root = blob::write_bytes(&data, &mut Flusher::new(&*alice_nodes)).expect("blob").root;
+    assert_eq!(cid::codec_of(&root), Some(cid::RAW), "one chunk: the root is the raw chunk");
+    alice.hold_tree(&root).await.expect("a one-chunk blob is held");
+    let id = alice.peer().peer_id().to_owned();
+    eventually("bob sees the holding", || {
+        let (bob, root, id) = (bob.clone(), root.clone(), id.clone());
+        async move { bob.holders(&root).await.unwrap_or_default().contains(&id) }
+    })
+    .await;
+    bob.fetch_tree(&root, FetchOptions { timeout: Some(Duration::from_secs(20)), ..Default::default() }).await.expect("fetched");
+    assert_eq!(blob::read_all(&*bob_nodes, &root).expect("read"), data);
+}

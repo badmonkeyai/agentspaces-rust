@@ -26,6 +26,7 @@
 //! [`Peer`]: super::Peer
 
 mod audit;
+mod failback;
 mod horizon;
 mod probes;
 mod redial;
@@ -102,6 +103,7 @@ enum Wake {
     DialRound,
     SeedCheck,
     DisplacedPull,
+    FailBack,
     Nudged,
 }
 
@@ -200,6 +202,8 @@ pub(super) struct Settings {
     pub horizon_engage_rounds: u32,
     /// The bootstrap chain a failed redial round asks again (`PeerConfig::bootstrap`).
     pub bootstrap: Option<crate::bootstrap::Bootstrap>,
+    /// The first fail-back wait (`PeerConfig::failback_after`, [`failback`]).
+    pub failback_after: Duration,
 }
 
 /// The listening role's settings ([`ListenConfig`]), clamped to sane ranges.
@@ -269,6 +273,15 @@ impl Settings {
             horizon: true,
             horizon_engage_rounds: agentspaces_wire::horizon::DEFAULT_ENGAGE_ROUNDS,
             bootstrap: None,
+            failback_after: failback::FAILBACK_FIRST,
+        }
+    }
+
+    /// With the first fail-back wait (clamped as every timer).
+    pub fn with_failback(self, failback_after: Duration) -> Self {
+        Self {
+            failback_after: failback_after.clamp(MIN_TIMER, MAX_TIMER),
+            ..self
         }
     }
 
@@ -400,6 +413,13 @@ pub(super) enum Inbound {
     },
     /// Redial `attempt` went a whole reconnect window without a link; it goes on redialing.
     WindowLapsed { attempt: u64 },
+    /// Fail-back dial `attempt` of the first seed `seed` answered, with the channel it opened
+    /// when it did ([`failback`]).
+    FailedBack {
+        channel: Option<Box<Channel>>,
+        seed: Seed,
+        attempt: u64,
+    },
     /// A listener accepted a channel.
     Accepted { channel: Box<Channel> },
 }
@@ -621,6 +641,8 @@ pub(super) struct Actor {
     dial_rounds: rounds::DialRounds,
     /// The dead-seed rule's state ([`seed_watch`]).
     seed_watch: seed_watch::SeedWatch,
+    /// The fail-back to the first seed ([`failback`]).
+    failback: failback::FailBack,
     /// What the seed dials counted ([`redial::DialCounts`]), shared with the redial tasks.
     dial_counts: Arc<redial::DialCounts>,
     /// When the next targeted round toward a displaced holder is due, if any line is held
@@ -785,6 +807,7 @@ impl Actor {
             horizon_view: horizon::HorizonView::default(),
             dial_rounds: rounds::DialRounds::default(),
             seed_watch: seed_watch::SeedWatch::default(),
+            failback: failback::FailBack::default(),
             dial_counts: start.dial_counts,
             displaced_pull_due: None,
             last_late_wake: None,
@@ -816,8 +839,10 @@ impl Actor {
             let round_at = self.dial_rounds.due();
             let seed_at = self.seed_check_at();
             let pull_at = self.displaced_pull_due;
+            let failback_at = self.failback_at();
             let armed = [
                 lease_at, want_at, sweep_at, collect_at, tick_at, round_at, seed_at, pull_at,
+                failback_at,
             ]
             .into_iter()
             .flatten()
@@ -840,6 +865,7 @@ impl Actor {
                 () = wake_at(round_at) => Wake::DialRound,
                 () = wake_at(seed_at) => Wake::SeedCheck,
                 () = wake_at(pull_at) => Wake::DisplacedPull,
+                () = wake_at(failback_at) => Wake::FailBack,
                 // The watchdog found this loop idle past its deadline: the next turn recomputes
                 // every deadline, and an overdue one fires at once.
                 () = beat.nudged() => Wake::Nudged,
@@ -873,6 +899,7 @@ impl Actor {
                 Wake::DialRound => self.on_dial_round(),
                 Wake::SeedCheck => self.on_seed_check(),
                 Wake::DisplacedPull => self.run_displaced_pulls(),
+                Wake::FailBack => self.on_failback_due(),
                 Wake::Nudged => {}
             }
             // SPEC §7.5a (D29): the warrants moved this turn: each member newly served gets its
@@ -1100,6 +1127,7 @@ impl Actor {
         self.link = Some(link);
         self.seed_watch.reset();
         self.current_seed = Some(seed);
+        self.arm_failback();
         self.link_watch.send_replace(Some(info.clone()));
         self.emit(PeerEvent::Connected(info));
         id
@@ -1357,6 +1385,11 @@ impl Actor {
                 seed,
                 attempt,
             } => self.on_dialed(*channel, seed, attempt),
+            Inbound::FailedBack {
+                channel,
+                seed,
+                attempt,
+            } => self.on_failed_back(channel, seed, attempt),
             Inbound::WindowLapsed { attempt } => {
                 // The peer never gives up redialing (owner decision 3 of 2026-11-23, the lenient
                 // retries of SPEC §9.4): a whole window without a link is said, and a join
@@ -2416,6 +2449,16 @@ impl Actor {
         }
         let stream = format!("{STREAM_SPACE_PREFIX}{space}");
         Some(self.whole_delta(&self.peer_id, &stream, &[]).unwrap_or_default())
+    }
+
+    /// [`Actor::export_space`] in parts of at most about `max` bytes, each a delta of its own;
+    /// `None` when this peer does not hold the space, no part when it holds nothing in it.
+    pub(super) fn export_space_parts(&self, space: &str, max: usize) -> Option<Vec<Vec<u8>>> {
+        if !self.spaces.contains(space) {
+            return None;
+        }
+        let stream = format!("{STREAM_SPACE_PREFIX}{space}");
+        Some(self.whole_delta_parts(&self.peer_id, &stream, max))
     }
 
     /// Merges a state [`Actor::export_space`] wrote, as a delta from a member: every writer's

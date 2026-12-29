@@ -59,7 +59,12 @@ impl Net {
     }
 
     async fn member(&self, address: &str, pieces: Arc<dyn PieceStore>) -> Content {
-        let mut config = PeerConfig::new(Identity::generate().expect("id"), GroupSpec::FoundingText(FOUNDING.to_owned()));
+        self.member_as(address, pieces, Identity::generate().expect("id")).await
+    }
+
+    /// A member under a given identity: a restart of the same member keeps its identity.
+    async fn member_as(&self, address: &str, pieces: Arc<dyn PieceStore>, identity: Identity) -> Content {
+        let mut config = PeerConfig::new(identity, GroupSpec::FoundingText(FOUNDING.to_owned()));
         config.seeds = vec![address.parse().expect("seed")];
         config.dialers = vec![Arc::new(self.network.dialer())];
         config.clock = Arc::new(SystemClock);
@@ -138,6 +143,73 @@ async fn artifacts_move_between_members_and_survive_a_restart() {
     assert!(carol.artifacts().iter().any(|a| a.manifest.root == ml.root && a.held == 80));
     dave.fetch_artifact(&ml.root, opts()).await.expect("dave from carol after her restart");
     assert_eq!(read(&dave, &ml.root), large);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&store_dir);
+}
+
+/// `Content::release_artifact`: a released artifact is withdrawn (no holder left for the others),
+/// its pieces leave the store, and a restart over the same store does not hold it again, while
+/// an artifact not released is held again as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_released_artifact_is_withdrawn_and_not_held_again_after_a_restart() {
+    let address = "127.0.0.1:7862";
+    let net = Net::start(address).await;
+    let store_dir = scratch("release-store");
+    let alice_identity = Identity::generate().expect("id");
+    let alice = net.member_as(address, Arc::new(FilePieces::open(&store_dir, 1 << 30).unwrap()), alice_identity.clone()).await;
+    let bob = net.member(address, Arc::new(MemoryPieces::new())).await;
+    let dir = scratch("release-files");
+    std::fs::write(dir.join("copy.txt"), bytes(200_000, 4)).unwrap();
+    std::fs::write(dir.join("kept.txt"), bytes(200_000, 5)).unwrap();
+    let copy = alice.publish_file(&dir.join("copy.txt"), small_pieces()).await.expect("copy");
+    let kept = alice.publish_file(&dir.join("kept.txt"), small_pieces()).await.expect("kept");
+    let alice_id = alice.peer().peer_id().to_owned();
+    eventually("bob sees alice hold the copy", || {
+        let (bob, root, id) = (&bob, copy.root.clone(), alice_id.clone());
+        async move { bob.holders(&root).await.unwrap_or_default().contains(&id) }
+    })
+    .await;
+
+    assert!(alice.release_artifact(&copy.root).await.expect("release"), "it was held");
+    assert!(!alice.release_artifact(&copy.root).await.expect("again"), "a second release finds nothing");
+    assert!(!alice.artifacts().iter().any(|a| a.manifest.root == copy.root), "its pieces left the store");
+    eventually("bob sees no holder of the released copy", || {
+        let (bob, root) = (&bob, copy.root.clone());
+        async move { bob.holders(&root).await.unwrap_or_default().is_empty() }
+    })
+    .await;
+
+    alice.close().await.unwrap();
+    let alice = net.member_as(address, Arc::new(FilePieces::open(&store_dir, 1 << 30).unwrap()), alice_identity).await;
+    let roots: Vec<String> = alice.artifacts().iter().map(|a| a.manifest.root.clone()).collect();
+    assert!(roots.contains(&kept.root), "an artifact not released is held again after a restart");
+    assert!(!roots.contains(&copy.root), "a released one is not");
+
+    // released after a restart: the manifest the first run wrote goes too, not only the new one
+    let manifests = |c: &Content, root: String| {
+        let space = c.peer().space(&ContentConfig::default().space);
+        async move {
+            let template = agentspaces::space::Template::new(agentspaces::content::MANIFEST_TYPE).tag_eq("root", root.as_str());
+            space.read_all(&template, 16).await.map(|v| v.len()).unwrap_or(0)
+        }
+    };
+    eventually("the restarted member holds both runs' manifests", || {
+        let count = manifests(&alice, kept.root.clone());
+        async move { count.await >= 2 }
+    })
+    .await;
+    assert!(alice.release_artifact(&kept.root).await.expect("release kept"));
+    let space = bob.peer().space(&ContentConfig::default().space);
+    eventually("bob sees no manifest of the released artifact from either run", || {
+        let (space, root) = (space.clone(), kept.root.clone());
+        async move {
+            let template = agentspaces::space::Template::new(agentspaces::content::MANIFEST_TYPE).tag_eq("root", root.as_str());
+            space.read_all(&template, 16).await.map(|v| v.is_empty()).unwrap_or(false)
+        }
+    })
+    .await;
+    alice.close().await.unwrap();
+    bob.close().await.unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&store_dir);
 }

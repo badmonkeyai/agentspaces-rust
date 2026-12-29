@@ -111,6 +111,7 @@ impl Peer {
             reconnect_window,
             peer_ad_interval,
             dial_timeout,
+            failback_after,
             join_timeout,
             resource_hints,
             founder,
@@ -165,7 +166,8 @@ impl Peer {
         .with_listen(space_max_bytes, &listen_config)
         .with_audit(audit, audit_budget)
         .with_horizon(horizon, horizon_engage_rounds)
-        .with_bootstrap(bootstrap);
+        .with_bootstrap(bootstrap)
+        .with_failback(failback_after);
         let bound = listen::bind(&listen_config.listeners, &identity).await?;
         let listen_addrs: Arc<[Seed]> = bound.iter().filter_map(listen::listen_seed).collect();
         let seeds = actor::expand_seeds(&seeds, &dialers, settings.dial_timeout).await;
@@ -461,6 +463,17 @@ impl Peer {
     pub async fn export_space(&self, space: &str) -> Option<Vec<u8>> {
         let space = space.to_owned();
         self.call(move |actor| actor.export_space(&space))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// [`Peer::export_space`] in parts of at most about `max` bytes each, every part a delta
+    /// [`Peer::import_space`] merges on its own: a durable copy of a space larger than the frame
+    /// cap (8 MiB), which no decoder reads in one piece. `None` when the peer does not hold it.
+    pub async fn export_space_parts(&self, space: &str, max: usize) -> Option<Vec<Vec<u8>>> {
+        let space = space.to_owned();
+        self.call(move |actor| actor.export_space_parts(&space, max))
             .await
             .ok()
             .flatten()

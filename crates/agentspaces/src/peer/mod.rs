@@ -204,6 +204,10 @@ pub struct PeerConfig {
     pub peer_ad_interval: Duration,
     /// The bound on one dial (default 10 s).
     pub dial_timeout: Duration,
+    /// How long after a link to a seed other than the first came up the peer dials the first
+    /// seed again (default 30 s); each miss doubles the wait, up to 5 min, and once the first
+    /// seed answers the link moves back to it (fail-back, owner decision of 2026-12-28).
+    pub failback_after: Duration,
     /// How long a join by GroupID waits for a verified founding advertisement (default 10 s).
     pub join_timeout: Duration,
     /// The resource hints the self-advertisement carries (text to text, SPEC §5.1): a join
@@ -334,6 +338,7 @@ impl PeerConfig {
             reconnect_window: Duration::from_secs(600),
             peer_ad_interval: Duration::from_secs(30),
             dial_timeout: Duration::from_secs(10),
+            failback_after: Duration::from_secs(30),
             join_timeout: Duration::from_secs(10),
             resource_hints: Map::new(),
             founder: None,
@@ -524,6 +529,11 @@ pub struct PeerCounters {
     pub session_frames: u64,
     /// Links re-established after a loss.
     pub reconnects: u64,
+    /// Dials of the first seed made while the dialed link went to a later one (fail-back, owner
+    /// decision of 2026-12-28).
+    pub failback_dials: u64,
+    /// Links moved back to the first seed after it answered a fail-back dial.
+    pub failbacks: u64,
     /// Reconnect windows that passed without a working link ([`PeerEvent::Unreachable`]); the
     /// peer redialed on through each.
     pub windows_lapsed: u64,

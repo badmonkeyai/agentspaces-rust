@@ -154,3 +154,29 @@ async fn an_entry_whose_lease_ended_before_the_import_is_not_taken() {
     assert_eq!(topics(&b).await, ["long-lived"]);
     b.close().await.expect("close");
 }
+
+/// A space exported in parts (each a delta of its own, for a copy past the frame cap) comes back
+/// whole when each part is imported in turn; claims are not split from their states.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_space_exported_in_parts_comes_back_whole() {
+    let (a, _seed_a) = alone().await;
+    for i in 0..12 {
+        write(&a, &format!("note-{i:02}-{}", "x".repeat(400)), "10m").await;
+    }
+    let parts = a.peer().export_space_parts(SPACE, 2_000).await.expect("held");
+    assert!(parts.len() > 1, "small parts: {} of them", parts.len());
+    let whole = a.peer().export_space(SPACE).await.expect("held");
+    assert!(parts.iter().all(|p| p.len() < whole.len()));
+    a.close().await.expect("close");
+
+    let (b, _seed_b) = alone().await;
+    let mut applied = 0;
+    for part in parts {
+        applied += b.peer().import_space(SPACE, part).await.expect("each part decodes");
+    }
+    assert_eq!(applied, 12);
+    let all = b.space(SPACE).read_all(&Template::new(NOTE), 50).await.expect("read_all");
+    assert_eq!(all.len(), 12, "every entry back");
+    assert_eq!(b.peer().export_space_parts("never-opened", 2_000).await, None);
+    b.close().await.expect("close");
+}

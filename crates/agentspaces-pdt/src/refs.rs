@@ -168,6 +168,8 @@ pub struct RefStats {
     pub swaps: u64,
     /// Chain-node fetches a base walk started (one per `vg` node it asked the swarm for).
     pub chain_fetches: u64,
+    /// Lapsed heads this member rewrote under its own signature (PD-R-08).
+    pub heads_rewritten: u64,
 }
 
 struct Own {
@@ -200,6 +202,9 @@ struct RefState {
     /// The name's head events since the last look: every head is recorded as it arrives, one
     /// written and cancelled between two reads included (Java's `toHead` on each event).
     events: Option<agentspaces::space::SpaceEvents>,
+    /// The heads the last reads found live, with when each entry's lease ends: the candidates of
+    /// the lapsed-head rewrite (PD-R-08, Java's `previousLive`).
+    seen_live: HashMap<String, (Head, i64)>,
 }
 
 /// The refs of an engine by name: each with its kind and its state.
@@ -309,14 +314,20 @@ impl Pdt {
             // A read holds the ref, and may wait its load timeout: the next tick tends it, well
             // within the grace and half a lease (Java's, Python's and Ruby's tick do the same).
             let Ok(mut state) = shared.try_lock() else { continue };
-            if state.own.is_empty() {
+            if state.own.is_empty() && state.seen_live.is_empty() {
                 continue;
             }
             let Some(kind) = [pref::KIND_MAP, pref::KIND_SET, pref::KIND_TREE].into_iter().find(|k| *k == kind) else {
                 continue;
             };
             let handle = Ref { pdt: self.clone(), name, kind, state: Arc::clone(&shared) };
-            let Ok(live) = handle.live(&mut state).await else { continue };
+            let Ok(mut live) = handle.live(&mut state).await else { continue };
+            // A rewrite is an own head from now on: read the heads again, so the tending below
+            // finds its entry live and renews it rather than forgetting it.
+            if handle.rewrite_lapsed(&mut state, &live).await > 0 {
+                let Ok(again) = handle.live(&mut state).await else { continue };
+                live = again;
+            }
             for head in &live {
                 if let Some(inline) = &head.inline
                     && !complete(&*self.inner.nodes, &head.root)
@@ -635,6 +646,7 @@ impl Ref {
                 state.ancestry.entry(head.root.clone()).or_insert(vg);
             }
             know(state, &head);
+            state.seen_live.insert(head.root.clone(), (head.clone(), entry.expires_at_millis()));
             live.push(head);
         }
         state.ignored.retain(|id| ids.contains(id));
@@ -1015,6 +1027,185 @@ impl Ref {
         state.stats.swaps += 1;
         self.pdt.inner.content.hold_tree(&root).await?;
         Ok(Swapped { root, entry: Some(entry), seq, inline_bytes: inline.map_or(0, |n| n.iter().map(Vec::len).sum()) })
+    }
+}
+
+impl Ref {
+    /// Rewrites each head the last reads found live whose lease ran out while no live head
+    /// supersedes it, when this member holds its root complete (PD-R-08, Java's `Refs.rewrite`):
+    /// same root, base and seq under this member's signature, the original stamp and issuer in
+    /// the reserved attrs so every reader keeps the merge order. A head its writer cancelled is
+    /// gone before its lease ends and is never rewritten. Answers how many it rewrote.
+    async fn rewrite_lapsed(&self, state: &mut RefState, live: &[Head]) -> usize {
+        let now = now_ms();
+        let live_roots: HashSet<&str> = live.iter().map(|h| h.root.as_str()).collect();
+        let bases: HashSet<&str> = live.iter().flat_map(|h| h.base.iter().map(String::as_str)).collect();
+        let mut gone = Vec::new();
+        let mut lapsed = Vec::new();
+        for (root, (head, expires)) in &state.seen_live {
+            if live_roots.contains(root.as_str()) {
+                continue;
+            }
+            if bases.contains(root.as_str()) || state.own.iter().any(|o| &o.root == root) || *expires > now {
+                // superseded, this member's own, or cancelled before its lease ran out: no rewrite
+                if *expires > now || bases.contains(root.as_str()) {
+                    gone.push(root.clone());
+                }
+                continue;
+            }
+            if complete(self.nodes(), root) {
+                lapsed.push(head.clone());
+            }
+        }
+        for root in gone {
+            state.seen_live.remove(&root);
+        }
+        let mut rewritten = 0;
+        for head in lapsed {
+            if self.write_rewrite(state, &head).await.is_ok() {
+                rewritten += 1;
+            }
+        }
+        rewritten
+    }
+
+    /// Rewrites `head` under this member's signature (PD-R-08) unless a live head already
+    /// carries its root: for a member that kept a version it wrote before a restart, whose
+    /// entry lapsed while nobody renewed it. The member must hold the root complete.
+    pub async fn rewrite(&self, head: &Head) -> Result<bool, PdtError> {
+        let mut state = self.state.lock().await;
+        let live = self.live(&mut state).await?;
+        if live.iter().any(|h| h.root == head.root) {
+            return Ok(false);
+        }
+        if !complete(self.nodes(), &head.root) {
+            return Err(PdtError::Invalid(format!("the root {} is not held complete", head.root)));
+        }
+        self.write_rewrite(&mut state, head).await?;
+        Ok(true)
+    }
+
+    async fn write_rewrite(&self, state: &mut RefState, head: &Head) -> Result<(), PdtError> {
+        let mut record = PRef::new(&self.name, self.kind, &head.root, head.base.clone(), head.seq, head.size);
+        record.mode = head.mode.clone();
+        if head.physical > 0 && !head.issuer.is_empty() {
+            let issuer = if head.issuer.contains('/') {
+                head.issuer.clone()
+            } else {
+                format!("{}/{}", head.issuer, agentspaces::peer::DEFAULT_AGENT_NAME)
+            };
+            record.set_attr(pref::ISSUED_ATTR, &format!("{}:{}:{}", head.physical, head.logical, head.issuer));
+            record.set_attr(pref::ISSUER_ATTR, &issuer);
+        }
+        let vg = head.ancestry.clone().or_else(|| state.ancestry.get(&head.root).cloned());
+        if let Some(vg) = vg {
+            record.set_attr(pref::ANCESTRY_ATTR, &vg);
+        }
+        if let Some(why) = record.violation() {
+            return Err(PdtError::Invalid(format!("the rewrite would be refused: {why}")));
+        }
+        let lease = Lease::from_millis(self.pdt.inner.config.head_lease.as_millis() as i64)
+            .map_err(|e| PdtError::Invalid(e.to_string()))?;
+        let entry = self
+            .pdt
+            .inner
+            .space
+            .write_value(pref::PREF_TYPE, record.to_value(), lease, record.tags())
+            .await
+            .map_err(|e| PdtError::Space(e.to_string()))?;
+        state.seen_live.remove(&head.root);
+        state.own.push(Own {
+            entry,
+            root: head.root.clone(),
+            base: head.base.clone(),
+            seq: head.seq,
+            renewed_at: Instant::now(),
+            superseded_at: None,
+            displaced: false,
+        });
+        state.stats.heads_rewritten += 1;
+        self.pdt.inner.wake.notify_one();
+        let _ = self.pdt.inner.content.hold_tree(&head.root).await;
+        Ok(())
+    }
+
+    /// Up to `n` earlier versions, newest first, found by walking base links from the current heads (Java
+    /// `Ref.history`, PD-R-09): a version no seen entry describes reads from its `vg` chain node, so the history
+    /// survives a restart; such a version carries seq and size 0 and no entry. The current heads are not listed
+    /// ([`Ref::heads`] answers them); a version is listed only when its tree is held here.
+    pub async fn history(&self, n: usize) -> Result<Vec<Head>, PdtError> {
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let mut state = self.state.lock().await;
+        let heads = self.load_heads(&mut state).await?;
+        let exclude: HashSet<String> = heads.iter().map(|h| h.root.clone()).collect();
+        state.chain_failed = false;
+        let sources = Self::chain_sources(&state, &heads);
+        let mut out = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut frontier: VecDeque<String> = heads.iter().map(|h| h.root.clone()).collect();
+        while let Some(cid) = frontier.pop_front() {
+            if out.len() >= n {
+                break;
+            }
+            if !seen.insert(cid.clone()) {
+                continue;
+            }
+            let version = match state.known.get(&cid) {
+                Some(v) => v.clone(),
+                None => match self.chain_node(&mut state, &cid, &sources).await {
+                    Some(node) => chain_version(&node, state.ancestry.get(&cid).cloned()),
+                    None => continue,
+                },
+            };
+            self.learn_parents(&mut state, &cid, &version.base, &sources).await;
+            if !exclude.contains(&cid) && complete(self.nodes(), &cid) {
+                out.push(version.clone());
+            }
+            frontier.extend(version.base.iter().cloned());
+        }
+        Ok(out)
+    }
+
+    /// The versions a retention rule keeps: the current heads, then every earlier version that is among the
+    /// newest `versions` or no older than `age` (whichever keeps more), newest first, walking at most `walk`.
+    pub async fn retained(&self, versions: usize, age: Duration, walk: usize) -> Result<Vec<Head>, PdtError> {
+        let mut out = self.heads().await?;
+        let cutoff = now_ms() - age.as_millis() as i64;
+        for (i, version) in self.history(walk).await?.into_iter().enumerate() {
+            if i < versions || version.physical >= cutoff {
+                out.push(version);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The map of any version held here, or fetched from the members that hold it.
+    pub async fn version_map(&self, root: &str) -> Result<PMap, PdtError> {
+        if !complete(self.nodes(), root) {
+            let options = FetchOptions { timeout: Some(self.pdt.inner.config.load_timeout), ..Default::default() };
+            let _ = self.pdt.inner.content.fetch_tree(root, options).await;
+        }
+        Ok(PMap::load(self.nodes(), root)?)
+    }
+}
+
+/// The version a chain node describes: its root, bases, writer and stamp; seq, size and entry stay unknown.
+fn chain_version(node: &VgNode, ancestry: Option<String>) -> Head {
+    let (physical, logical) = Stamp::parse(&node.stamp).map(|s| (s.physical, s.logical.max(0) as u32)).unwrap_or((0, 0));
+    Head {
+        root: node.root.clone(),
+        base: node.bases.clone(),
+        seq: 0,
+        size: 0,
+        mode: pref::MODE_MULTI.to_string(),
+        issuer: node.issuer.split('/').next().unwrap_or_default().to_string(),
+        physical,
+        logical,
+        entry_id: String::new(),
+        inline: None,
+        ancestry,
     }
 }
 

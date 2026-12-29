@@ -1,5 +1,7 @@
 # agentspaces-rust (Rust)
 
+AgentSpaces is Bad Monkey AI's open-source peer-to-peer coordination framework for AI agents and services. This repository adds a Rust peer with its own Ed25519 identity, the `aspace` command-line tool, and the spacewalk terminal file sharer.
+
 ## Introducing AgentSpaces by Bad Monkey AI
 
 **A peer-to-peer coordination fabric for agents, services, and the people who work with them.**
@@ -64,7 +66,7 @@ agentspaces:
 ```toml
 [package]
 name = "fulfiller"
-version = "0.5.0"
+version = "0.8.0"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
@@ -74,7 +76,7 @@ publish = false
 
 [dependencies]
 # Until agentspaces is on crates.io, build against this repository's crate.
-# Once it is published, write this line instead:  agentspaces = "0.5.0"
+# Once it is published, write this line instead:  agentspaces = "0.8.0"
 agentspaces = { path = "../crates/agentspaces" }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
@@ -347,12 +349,14 @@ Built and tested today:
 - the listening role: `aspace seed` founds or serves a group, admits members under its open or invite membership, and replicates what they write, so a fleet needs no other implementation;
 - spaces: write, read, take, complete, watch, and notify, typed entries, and the blocking facade;
 - workers and their AgentCards, remote actions, and the fleet catalogue;
+- artifacts on the content swarm: `aspace put`, `aspace get`, `aspace content ls`, and the [spacewalk](crates/spacewalk/README.md) terminal UI;
+- persistent values on refs (`agentspaces-pdt`), and joining through beacon documents, DNS, and multicast (`agentspaces-bootstrap`);
+- the model service and its conversations ([Models and conversations](#models-and-conversations));
 - `aspace` with every command below, including `aspace daemon` and `aspace mcp`.
 
 Next, roughly in this order:
 
 - capabilities: votes, aggregates, semantic discovery, the connector clients, session attestation, and the `ws` transport;
-- artifacts: the content swarm, with `aspace put` and `aspace get`;
 - bindings: a C header, Swift and Kotlin packages, and a WASI component;
 - framework adapters: rig tools and workers, an ACP supervisor, `aspace hook` for the hooks of coding assistants such as Codex and Claude Code, and MCP servers imported as fleet agents;
 - release binaries and packages on crates.io.
@@ -687,10 +691,10 @@ A Rust member is a member like any other, so the repository proves it against th
 
 **Golden vectors.** `crates/agentspaces-wire/tests/golden.json` is a copy of the vectors in the [AgentSpaces specification](https://github.com/badmonkeyai/agentspaces-spec), which the Java codec produced.
 
-- The suite covers 231 of the 324 vectors. It reproduces their encodings and signatures byte for byte (Ed25519 signing is deterministic) and re-encodes each to its own bytes.
-- It refuses all 68 hostile inputs, as Java does, each `DIGEST` and `PULL_RESP` carrier of SPEC annex I.6 for its own form rule.
-- The other 93 vectors belong to features this peer does not have yet, such as DTLS, WebRTC, the content swarm, and the renewal and horizon rules of SPEC §7.2 and §7.3.
-- A coverage test fails when a vector is neither tested nor listed as skipped with its reason.
+- The suite reproduces the encodings and signatures of the [golden vectors](https://github.com/badmonkeyai/agentspaces-spec/blob/main/docs/vectors.md#the-count) byte for byte (Ed25519 signing is deterministic) and re-encodes each to its own bytes.
+- It refuses every hostile `adv_*` input, as Java does, each `DIGEST` and `PULL_RESP` carrier of SPEC annex I.6 for its own form rule.
+- It skips the vectors of features this peer does not run yet: DTLS, WebRTC, the ordered-log client, the PDT 2 value and store forms, the connector clients, and the multicast beacon locator.
+- A coverage test fails when a vector is neither tested nor listed as skipped with its reason. `cargo test -p agentspaces-wire --test integration golden_coverage -- --nocapture --test-threads=1` prints the split: 309 vectors named by a test and 51 skipped, on 2026-12-28.
 
 **The audit vectors.** `crates/agentspaces-wire/tests/audit-vectors.json` is a copy of the specification's vectors for the fingerprinted trie of SPEC annex I.6. This crate's trie, partner answers, and asker fold all 32 sets and 9 descents, and all 1,255 rows agree.
 
@@ -768,6 +772,12 @@ The crates share one version, `[workspace.package] version` in `Cargo.toml`, whi
 5. Publish to crates.io in dependency order, each after the one before is live: `agentspaces-wire`, `agentspaces-derive`, `agentspaces`, `agentspaces-mcp`, then `aspace`.
 
 Release binaries of `aspace` come later. Until then, `cargo install --locked --path crates/aspace` builds it.
+
+## Where to read next
+
+- [The Rust guide](https://badmonkey.ai/agentspaces/rust-guide.html#install): a newcomer's walk from install to the aspace command and spacewalk.
+- [Rust in the developer guide](https://badmonkey.ai/agentspaces/developer-guide-other-languages.html#ol-rust): how this crate maps onto the Java chapters.
+- [The AgentSpaces packages map](https://badmonkey.ai/agentspaces/packages.html): every open package on one page, by layer and language, with its guides and repository.
 
 ## Contributing and security
 

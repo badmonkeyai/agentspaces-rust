@@ -542,3 +542,73 @@ async fn a_version_written_and_cancelled_between_two_reads_is_known_from_its_rec
     assert_eq!(after.conflicts, before.conflicts, "merged against v0, no head taken whole");
     assert_eq!(after.chain_fetches, before.chain_fetches, "v1 was known from its record, so no chain node was asked for");
 }
+
+/// History (Java `Ref.history`): the earlier versions newest first, the current head left out; any version's map
+/// reads back; the retention rule keeps the newest N or the young ones.
+#[tokio::test(flavor = "multi_thread")]
+async fn history_lists_earlier_versions_newest_first_and_each_reads_back() {
+    let net = Net::start("127.0.0.1:7869").await;
+    let alice = net.member().await;
+    let r = alice.map_ref("history").expect("ref");
+    let mut roots = Vec::new();
+    for i in 0..4 {
+        let value = format!("v{i}");
+        let swapped = r
+            .swap_map(|nodes, map| map.assoc(nodes, &text("file"), &text(&value)))
+            .await
+            .expect("swap");
+        roots.push(swapped.root);
+    }
+    let heads: Vec<String> = r.heads().await.expect("heads").iter().map(|h| h.root.clone()).collect();
+    assert_eq!(heads, vec![roots[3].clone()], "one current head");
+    let history: Vec<String> = r.history(10).await.expect("history").iter().map(|h| h.root.clone()).collect();
+    assert_eq!(history, vec![roots[2].clone(), roots[1].clone(), roots[0].clone()], "newest first, head left out");
+    assert_eq!(r.history(2).await.expect("history").len(), 2, "bounded");
+    for (i, root) in roots.iter().enumerate() {
+        let map = r.version_map(root).await.expect("version");
+        assert_eq!(map.get(&**alice.nodes(), &text("file")).unwrap(), Some(text(&format!("v{i}"))));
+    }
+    // retention: the newest 2 earlier versions, or anything younger than an hour (all of them here)
+    assert_eq!(r.retained(2, Duration::ZERO, 100).await.expect("retained").len(), 3, "head + 2");
+    assert_eq!(r.retained(0, Duration::from_secs(3600), 100).await.expect("retained").len(), 4, "head + every young one");
+}
+
+/// PD-R-08: a ref survives its writer's death. The writer's head lapses with nobody renewing it; a member
+/// that holds its root complete rewrites it under its own signature, the value reads the same, and the
+/// rewrite keeps the original stamp's merge order (Java `HeadLifecycleTest`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lapsed_head_is_rewritten_by_a_member_that_holds_its_root() {
+    let net = Net::start("127.0.0.1:7870").await;
+    let short = || PdtConfig { head_lease: Duration::from_secs(2), load_timeout: Duration::from_secs(5), ..PdtConfig::default() };
+    let alice = net.member_with(short()).await;
+    let bob = net.member_with(short()).await;
+    let written = alice.map_ref("survives").expect("ref");
+    let swapped = written
+        .swap_map(|nodes, map| map.assoc(nodes, &text("file"), &text("kept")))
+        .await
+        .expect("swap");
+    let followed = bob.map_ref("survives").expect("ref");
+    sees(&followed, &bob, "file", Some("kept")).await;
+    let original = followed.heads().await.expect("heads");
+    assert_eq!(original.len(), 1);
+    let alice_id = alice.content().peer().peer_id().to_owned();
+    assert_eq!(original[0].issuer, alice_id);
+
+    // The writer goes away; its head is no longer renewed and lapses after its 2 s lease.
+    let _ = alice.content().peer().close().await;
+    drop(written);
+    drop(alice);
+    eventually("the follower rewrites the lapsed head", || {
+        let followed = followed.clone();
+        async move { followed.stats().await.heads_rewritten >= 1 }
+    })
+    .await;
+    // Past another lease the rewrite is still live: the follower renews it as its own.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let heads = followed.heads().await.expect("heads");
+    assert_eq!(heads.len(), 1, "one head: {heads:?}");
+    assert_eq!(heads[0].root, swapped.root, "the same root");
+    assert_eq!(heads[0].seq, original[0].seq, "the same seq");
+    assert_eq!(heads[0].issuer, alice_id, "the original issuer orders the merge");
+    assert_eq!(value_of(&followed, &bob, "file").await, Some(text("kept")));
+}

@@ -91,6 +91,69 @@ impl FileNodes {
     fn forget(&self, c: &str) {
         self.held.lock().unwrap_or_else(|e| e.into_inner()).remove(c);
     }
+
+    /// Every node held, by CID.
+    pub fn cids(&self) -> Vec<String> {
+        self.held.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect()
+    }
+
+    /// Deletes one node; answers whether it was held.
+    pub fn remove(&self, c: &str) -> bool {
+        if !self.has(c) {
+            return false;
+        }
+        let path = self.path_of(c);
+        let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let _ = std::fs::remove_file(&path);
+        self.forget(c);
+        let mut bytes = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
+        *bytes = bytes.saturating_sub(len);
+        true
+    }
+
+    /// Node collection (annex H, retention): keeps every node reachable over links from `keep` (tree roots, blob
+    /// roots, `vg` nodes, whose parent chain is kept but not the versions they name) and deletes the rest. A root that is not held is skipped; a node that fails to decode is
+    /// kept, never followed. Answers the nodes and bytes deleted.
+    pub fn collect(&self, keep: &[String]) -> Collected {
+        let mut marked: HashSet<String> = HashSet::new();
+        let mut stack: Vec<String> = keep.iter().filter(|c| self.has(c)).cloned().collect();
+        while let Some(c) = stack.pop() {
+            if !marked.insert(c.clone()) {
+                continue;
+            }
+            let Some(data) = self.get(&c) else { continue };
+            // A version-graph node names its version's root and bases as CIDs; following them would keep every
+            // version it describes. Only its parent chain (`p`) is kept, so history can still be walked.
+            if let Ok(node) = agentspaces::wire::pdt::node::decode(&data, Some(&c))
+                && node.kind == agentspaces::wire::pdt::node::KIND_VG
+            {
+                stack.extend(node.links("p").iter().filter(|l| self.has(l) && !marked.contains(*l)).cloned());
+                continue;
+            }
+            if let Ok(links) = agentspaces::wire::pdt::node::links(&data, Some(&c)) {
+                stack.extend(links.into_iter().filter(|l| self.has(l) && !marked.contains(l)));
+            }
+        }
+        let before = self.total_bytes();
+        let mut nodes = 0;
+        for c in self.cids() {
+            if !marked.contains(&c) && self.remove(&c) {
+                nodes += 1;
+            }
+        }
+        Collected { nodes, bytes: before.saturating_sub(self.total_bytes()), kept: marked.len() }
+    }
+}
+
+/// What a node collection did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Collected {
+    /// Nodes deleted.
+    pub nodes: usize,
+    /// Bytes freed.
+    pub bytes: u64,
+    /// Nodes kept.
+    pub kept: usize,
 }
 
 impl Nodes for FileNodes {
@@ -163,6 +226,38 @@ mod tests {
         assert!(store.get(&chunk).is_none());
         assert!(!store.has(&chunk));
         assert!(blob::read_all(&store, &root).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collection_keeps_what_the_kept_roots_reach_and_deletes_the_rest() {
+        use agentspaces::wire::cbor::{self, Value};
+        use agentspaces::wire::pdt::champ::PMap;
+        let dir = std::env::temp_dir().join(format!("filenodes-collect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = FileNodes::open(&dir).unwrap();
+        let blob = |seed: u32| -> Vec<u8> { (0..300_000u32).map(|i| (i.wrapping_add(seed).wrapping_mul(2_654_435_761) >> 9) as u8).collect() };
+        let kept_blob = blob::write_bytes(&blob(1), &mut Flusher::new(&store)).unwrap().root;
+        let gone_blob = blob::write_bytes(&blob(2), &mut Flusher::new(&store)).unwrap().root;
+        let mut map = PMap::empty();
+        for i in 0..200 {
+            map = map.assoc(&store, &cbor::encode(&Value::from(format!("k{i}").as_str())), &cbor::encode(&Value::from(i as i64))).unwrap();
+        }
+        let (kept_map, _) = map.commit(&store).unwrap();
+        let old = PMap::load(&store, &kept_map).unwrap().assoc(&store, &cbor::encode(&Value::from("k0")), &cbor::encode(&Value::from("changed"))).unwrap();
+        let (old_map, _) = old.commit(&store).unwrap();
+        let before = store.len();
+
+        let done = store.collect(&[kept_map.clone(), kept_blob.clone(), "not-held".to_string()]);
+        assert!(done.nodes > 0 && done.bytes > 0, "{done:?}");
+        assert_eq!(store.len(), before - done.nodes);
+        assert_eq!(blob::read_all(&store, &kept_blob).unwrap(), blob(1), "a kept blob reads whole");
+        assert!(PMap::load(&store, &kept_map).unwrap().items(&store).unwrap().len() == 200, "a kept map reads whole");
+        assert!(blob::read_all(&store, &gone_blob).is_err(), "an unkept blob is gone");
+        assert!(!store.has(&old_map), "an unkept version's root is gone");
+        let reopened = FileNodes::open(&dir).unwrap();
+        assert_eq!(reopened.len(), store.len(), "deleted on disk, not only in memory");
+        assert_eq!(store.collect(&[kept_map, kept_blob]).nodes, 0, "a second collection finds nothing");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

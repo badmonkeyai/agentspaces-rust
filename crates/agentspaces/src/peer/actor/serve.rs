@@ -1877,6 +1877,30 @@ impl Actor {
         Some(encode_pieces(stream, &pieces))
     }
 
+    /// [`Actor::whole_delta`] in parts of at most about `max` bytes each, every part a delta of
+    /// its own: what an empty replica would pull, for a durable copy no decoder refuses (each
+    /// part under the frame cap). Claims come first, so a claim never follows its state.
+    pub(super) fn whole_delta_parts(&self, asker: &str, stream: &str, max: usize) -> Vec<Vec<u8>> {
+        let pieces = self.missing_pieces(asker, stream, &[], self.now());
+        let mut parts = Vec::new();
+        let mut batch: Vec<Piece<'_>> = Vec::new();
+        let mut size = 0usize;
+        for piece in pieces {
+            let next = piece.size();
+            if !batch.is_empty() && size + next > max {
+                parts.push(encode_pieces(stream, &batch));
+                batch.clear();
+                size = 0;
+            }
+            size += next;
+            batch.push(piece);
+        }
+        if !batch.is_empty() {
+            parts.push(encode_pieces(stream, &batch));
+        }
+        parts
+    }
+
     /// Registers that `partner`'s PULL_RESP answers a body this peer sent, for
     /// [`EXPECTED_FOR`].
     pub(super) fn expect_answer(&mut self, partner: &str) {

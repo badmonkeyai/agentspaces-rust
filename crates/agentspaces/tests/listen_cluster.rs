@@ -312,3 +312,105 @@ async fn members_fail_over_to_a_second_listening_peer_and_keep_working() {
     }
     let _ = second.close().await;
 }
+
+/// A member that failed over to the second listening peer moves back to the first once the first
+/// restarts (fail-back, owner decision of 2026-12-28), and so hears the frames the first
+/// addresses to it again. Before fail-back the member stayed on the second for good: the first
+/// held no link to it, and a content-swarm request it addressed to the member reached no one
+/// (harness-file-history, 2026-12-28).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_moves_back_to_its_first_seed_when_it_restarts_and_hears_it_again() {
+    let network = MemoryNetwork::new();
+    let (first_address, second_address) = ("127.0.0.1:7831", "127.0.0.1:7832");
+    let founding = GroupSpec::FoundingText("agentspaces-rust-failback".to_owned());
+    let first_identity = Identity::generate().expect("identity");
+    let listening = |identity: Identity, address: &str, seeds: &[&str]| {
+        let mut config = PeerConfig::new(identity, founding.clone())
+            .listen_on(ListenerSpec::bound(Arc::new(network.listen(address))));
+        config.seeds = seeds
+            .iter()
+            .map(|seed| seed.parse().expect("seed"))
+            .collect();
+        config.dialers = vec![Arc::new(network.dialer())];
+        config.clock = system();
+        config.reconnect_interval = Duration::from_millis(100);
+        config.listen.anti_entropy_period = Some(Duration::from_millis(200));
+        config
+    };
+    let first = Peer::start(listening(first_identity.clone(), first_address, &[]))
+        .await
+        .expect("the first hub");
+    let second = Peer::start(listening(
+        Identity::generate().expect("identity"),
+        second_address,
+        &[first_address],
+    ))
+    .await
+    .expect("the second hub");
+    linked(&first, second.peer_id()).await;
+
+    let mut config = PeerConfig::new(Identity::generate().expect("identity"), founding.clone());
+    config.seeds = vec![
+        first_address.parse().expect("seed"),
+        second_address.parse().expect("seed"),
+    ];
+    config.dialers = vec![Arc::new(network.dialer())];
+    config.clock = system();
+    config.reconnect_interval = Duration::from_millis(50);
+    config.dial_timeout = Duration::from_secs(1);
+    config.failback_after = Duration::from_millis(300);
+    let member = Peer::start(config).await.expect("a member");
+    linked(&first, member.peer_id()).await;
+
+    // The first hub restarts: the member fails over to the second meanwhile.
+    let _ = first.close().await;
+    network.unlisten(first_address);
+    let seed_is = |peer: &Peer, want: &str, what: &'static str| {
+        let peer = peer.clone();
+        let want = want.to_owned();
+        async move {
+            eventually(what, || {
+                let peer = peer.clone();
+                let want = want.clone();
+                async move { peer.seed_peer().await.as_deref() == Some(want.as_str()) }
+            })
+            .await;
+        }
+    };
+    seed_is(&member, second.peer_id(), "the failover to the second hub").await;
+    let first = Peer::start(listening(first_identity, first_address, &[]))
+        .await
+        .expect("the first hub again");
+    seed_is(&member, first.peer_id(), "the move back to the first hub").await;
+    linked(&first, member.peer_id()).await;
+    assert!(member.counters().await.failbacks >= 1);
+
+    // The first hub's addressed frames reach the member again.
+    let mut events = member.subscribe();
+    let first_id = first.peer_id().to_owned();
+    first
+        .send_pipe(member.peer_id(), "aspace:cap/failback-test", b"hello")
+        .await
+        .expect("send");
+    let heard = tokio::time::timeout(PATIENCE, async {
+        loop {
+            match events.recv().await {
+                Ok(agentspaces::peer::PeerEvent::Pipe {
+                    from,
+                    capability,
+                    payload,
+                }) if capability == "aspace:cap/failback-test" => {
+                    return (from, payload);
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => panic!("events closed"),
+            }
+        }
+    })
+    .await
+    .expect("the pipe frame in time");
+    assert_eq!(heard, (first_id, b"hello".to_vec()));
+    let _ = member.close().await;
+    let _ = second.close().await;
+    let _ = first.close().await;
+}

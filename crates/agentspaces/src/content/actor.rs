@@ -278,6 +278,14 @@ impl Actor {
                     Ok(PeerEvent::Pipe { from, capability, payload }) if capability == CAPABILITY => {
                         self.on_frame(from, payload).await;
                     }
+                    // A seed that restarted lost this member's advertisement, and asks no tree of a member whose
+                    // `trees` advertisement it has not seen: say it again now, and once more shortly, in case the
+                    // seed was still starting (harness-file-history, 2026-12-28).
+                    Ok(PeerEvent::Reconnected { .. }) => {
+                        let _ = self.advertise().await;
+                        let again = self.config.advertise_every.saturating_sub(Duration::from_secs(10));
+                        self.advertised_at = Instant::now().checked_sub(again).unwrap_or_else(Instant::now);
+                    }
                     Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
@@ -331,6 +339,9 @@ impl Actor {
                 let _ = reply.send(self.hold_artifact(*manifest, table, lease).await);
             }
             Command::FetchArtifact { root, options, reply } => self.start_artifact(root, options, reply).await,
+            Command::ReleaseArtifact { root, reply } => {
+                let _ = reply.send(self.release_artifact(&root).await);
+            }
             Command::Close { .. } => {}
         }
     }

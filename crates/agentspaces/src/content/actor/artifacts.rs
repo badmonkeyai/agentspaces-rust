@@ -188,6 +188,37 @@ impl Actor {
         }
     }
 
+    /// Stops holding one artifact: withdraws its holding and the manifest this member wrote, stops
+    /// renewing them, and drops its pieces (and any file served in place). Answers whether it was held.
+    pub(super) async fn release_artifact(&mut self, root: &str) -> bool {
+        let held = self.held_artifacts.remove(root);
+        if let Some(h) = &held {
+            if let Some(id) = &h.holding_entry {
+                let _ = self.space.cancel(id).await;
+            }
+            if let Some(id) = &h.manifest_entry {
+                let _ = self.space.cancel(id).await;
+            }
+        }
+        // what an earlier run of this member wrote for it too: a store re-held at start wrote new
+        // entries, and the old ones would stay listed until their own leases ended
+        let me = self.peer.peer_id().to_string();
+        for kind in [MANIFEST_TYPE, forms::HOLDING_TYPE] {
+            let template = Template::new(kind).tag_eq("root", root);
+            if let Ok(entries) = self.space.read_all(&template, 64).await {
+                for e in entries {
+                    if e.issuer().split('/').next() == Some(me.as_str()) {
+                        let _ = self.space.cancel(e.entry_id()).await;
+                    }
+                }
+            }
+        }
+        self.shared.in_place.lock().unwrap_or_else(|e| e.into_inner()).remove(root);
+        self.shared.pieces.forget(root);
+        self.shared.pieces.flush();
+        held.is_some()
+    }
+
     /// Withdraws every artifact holding (on close).
     pub(super) async fn release_artifacts(&mut self) {
         let held: Vec<HeldArtifact> = self.held_artifacts.drain().map(|(_, h)| h).collect();

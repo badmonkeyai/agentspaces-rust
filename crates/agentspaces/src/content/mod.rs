@@ -270,6 +270,10 @@ enum Command {
         options: FetchOptions,
         reply: oneshot::Sender<Result<FetchReport, ContentError>>,
     },
+    ReleaseArtifact {
+        root: String,
+        reply: oneshot::Sender<bool>,
+    },
     Close {
         reply: oneshot::Sender<()>,
     },
@@ -502,6 +506,15 @@ impl Content {
     pub async fn hold_tree(&self, root: &str) -> Result<(), ContentError> {
         let root = root.to_string();
         self.ask(|reply| Command::HoldTree { root, reply }).await?
+    }
+
+    /// Stops holding an artifact this member published or fetched: its holding entry and the
+    /// manifest entry this member wrote are withdrawn, renewal stops, and its pieces leave the
+    /// store, so it is not held again at the next start. For copies with a lifetime of their own,
+    /// such as a cache's. Answers whether it was held.
+    pub async fn release_artifact(&self, root: &str) -> Result<bool, ContentError> {
+        let root = root.to_string();
+        self.ask(|reply| Command::ReleaseArtifact { root, reply }).await
     }
 
     /// Stops holding a tree: its holding entry is withdrawn (the nodes stay in the store).
